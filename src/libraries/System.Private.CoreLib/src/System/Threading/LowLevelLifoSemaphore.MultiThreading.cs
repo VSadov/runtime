@@ -112,12 +112,12 @@ internal sealed partial class LowLevelLifoSemaphore
 
     private bool ClaimedBySpin(long spinStartTick, int spinLimitScaled)
     {
-        long arrivalTicks = Stopwatch.GetTimestamp() - spinStartTick;
-        RecordSpinArrival(arrivalTicks);
+        long now = Stopwatch.GetTimestamp();
+        RecordSignal(spinStartTick, now);
 
         // The time spun was wasted if the dispatch that follows finds no work (see RecordClaimOutcome). A spin ends about at its
         // limit, so time beyond the limit is time that the thread was descheduled, not spinning.
-        t_claimCapStep = WastedSpinCapStep(Math.Max(1, Math.Min(ToScaledUsec(arrivalTicks), spinLimitScaled)));
+        t_claimCapStep = WastedSpinCapStep(Math.Max(1, Math.Min(ToScaledUsec(now - spinStartTick), spinLimitScaled)));
         return true;
     }
 

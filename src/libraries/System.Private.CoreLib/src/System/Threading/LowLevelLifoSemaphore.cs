@@ -24,11 +24,15 @@ namespace System.Threading
         //    would, so a signal that arrives later is not worth spinning for.
         // 3. The estimate of a useful spin (_dynamicSpinLimitScaled), which is the limit a spin actually has. It follows the
         //    arrival of signals: the time from the start of a spin to the signal that it claimed, or for a spin that ran out and
-        //    parked, to the wake that ended the park (see RecordSpinArrival). Each outcome moves the estimate by what it is worth:
-        //    an arrival that a longer spin could have caught, later than half of the estimate but before the cut-off, steps it up
-        //    by what catching it is worth (the wake latency); an arrival after the cut-off steps it down by the spin that
-        //    it wasted, the estimate itself; an earlier arrival leaves it unchanged, since a shorter spin would not have saved
-        //    anything. The estimate rises while the late catches pay for the wasted spins, and settles where they break even.
+        //    parked, to the wake that ended the park (see RecordSpinArrival). A spin has an arrival only if its signal is the
+        //    first since its start to end the wait of any thread (see RecordSignal). Threads that spin at the same time thus make
+        //    one sample, whether a burst of signals ends their spins or wakes end their parks, so steps up and steps down count
+        //    alike however many threads spin; how many spin is for the spinner cap to decide.
+        //    Each outcome moves the estimate by what it is worth: an arrival that a longer spin could have caught, later than
+        //    half of the estimate but before the cut-off, steps it up by what catching it is worth (the wake latency); an
+        //    arrival after the cut-off steps it down by the spin that it wasted, the estimate itself; an earlier arrival leaves
+        //    it unchanged, since a shorter spin would not have saved anything. The estimate rises while the late catches pay for
+        //    the wasted spins, and settles where they break even.
         //
         // The limit of a spin is a deadline that the spin honors. Only its first InitialSpinIterations iterations, which take
         // about as long as the lowest estimate, do not read the clock; after them, the spin checks the deadline after every
@@ -88,8 +92,10 @@ namespace System.Threading
         // The weight of the wake latency that a trial would have saved against the time spun. A park costs more than its latency:
         // the wake, issued by a thread that is busy with work, and the switch to the woken thread cost processor time that a spin
         // which claims the signal does not. Weighed one to one against the spinning, the latency alone keeps the cap near one
-        // spinner even where more spinners pay for themselves in throughput. The weight is empirical.
-        private const int SpinnerCapUpWeight = 16;
+        // spinner even where more spinners pay for themselves in throughput. The weight is empirical: doubling it shortened the
+        // median delay of work that arrived as the threads ran out of it, but not the tail, at the cost of a few percent more
+        // processor time per work item.
+        private const int SpinnerCapUpWeight = 8;
 
         // The cooldown roughly serves as detection that the thread did not spend time being blocked.
         // If it woke in under 4 microseconds, it was likely a fast/trivial wake without blocking.
@@ -126,12 +132,12 @@ namespace System.Threading
             internal long _wakeIssuedTimestamp;
 
             // The start of the spin that preceded the park, zero if there was none. Written before the blocker is pushed and
-            // read by the thread that pops it to wake it. See RecordSpinArrival.
+            // read by the thread that pops it to wake it. See RecordSignal.
             internal long _spinStartTimestamp;
 
             // Whether another blocker was pushed above this one while it was parked. Wakes are LIFO, so a signal that arrived
             // while it was covered woke the blocker above it instead, and its own wake does not show when the first signal that a
-            // longer spin could have caught arrived. Written under _blockerStackLock.
+            // spin could have claimed arrived. See TrialCapStep. Written under _blockerStackLock.
             internal bool _covered;
 
             // The time the spinner cap refused to let the thread spin before the park, zero if it did not. Written before the
@@ -589,15 +595,28 @@ namespace System.Threading
         private int SpinLimitScaled() =>
             _maxSpinLimitScaled == 0 ? 0 : Math.Max(MinSpinLimitScaled, Math.Min(_dynamicSpinLimitScaled, WakeBoundUpperLimitScaled()));
 
+        // Records a signal that ends the wait of a thread at now: one that the thread claims by spinning, or one that the parked
+        // thread is woken for. spinStartTimestamp is the start of the spin of the thread, zero if it did not spin. The signal is
+        // an arrival for the spin (see RecordSpinArrival) only if no other signal ended a wait since the spin started: a later
+        // signal does not show when the first one that the spin could have claimed arrived. So the threads that spun for a
+        // signal make at most one sample, recorded by the thread whose wait it ends, however many of them there were.
+        private void RecordSignal(long spinStartTimestamp, long now)
+        {
+            long lastSignal = _separated._lastSignalTimestamp;
+            _separated._lastSignalTimestamp = now;
+            if (spinStartTimestamp != 0 && spinStartTimestamp >= lastSignal)
+            {
+                RecordSpinArrival(now - spinStartTimestamp);
+            }
+        }
+
         // Records the arrival of a signal, as the time from the start of a spin: the time of the claim for a spin that claimed it,
         // or the time the wake was issued for a spin that ran out and parked. An arrival later than half of the estimate of a
         // useful spin and before the cut-off could have been caught by a somewhat longer spin, and steps the estimate up by a
         // fraction of what catching it is worth; an arrival after the cut-off steps it down by the same fraction of the
-        // spin that it wasted; an earlier arrival leaves it unchanged. A parked thread that was covered by another (see
-        // LifoBlockerNode._covered) did not see the signals that arrived meanwhile, so its arrival after the cut-off says nothing
-        // about the spin and is left out. The estimate stays within [MinSpinLimitScaled, cut-off], and is written only when it
-        // changes.
-        private void RecordSpinArrival(long arrivalTicks, bool covered = false)
+        // spin that it wasted; an earlier arrival leaves it unchanged. The estimate stays within [MinSpinLimitScaled, cut-off],
+        // and is written only when it changes.
+        private void RecordSpinArrival(long arrivalTicks)
         {
             int arrival = ToScaledUsec(arrivalTicks);
             int upper = WakeBoundUpperLimitScaled();
@@ -606,11 +625,6 @@ namespace System.Threading
             int newLimit;
             if (arrival >= upper)
             {
-                if (covered)
-                {
-                    return;
-                }
-
                 newLimit = limit - Math.Max(1, limit >> DynamicSpinLimitStepShift);
             }
             else if (arrival > limit / 2)
@@ -705,15 +719,11 @@ namespace System.Threading
                     long now = Stopwatch.GetTimestamp();
                     long spinStart = top._spinStartTimestamp;
                     long refusal = top._refusalTimestamp;
-                    bool covered = top._covered;
-                    top._capStep = refusal != 0 && !covered ? TrialCapStep(now - refusal) : 0;
+                    top._capStep = refusal != 0 && !top._covered ? TrialCapStep(now - refusal) : 0;
                     top._wakeIssuedTimestamp = now;
                     top._blocker.WakeOne();
 
-                    if (spinStart != 0)
-                    {
-                        RecordSpinArrival(now - spinStart, covered);
-                    }
+                    RecordSignal(spinStart, now);
                 }
 
                 return;
@@ -877,9 +887,17 @@ namespace System.Threading
         [StructLayout(LayoutKind.Explicit, Size = 2 * PaddingHelpers.CACHE_LINE_SIZE)]
         private struct CacheLineSeparatedCounts
         {
-            /// <safety>The struct's single field is cache-line padded and overlaps nothing; Counts wraps only a ulong, so accessing it cannot forge a managed reference or read out of bounds.</safety>
+            /// <safety>Cache-line padded and overlaps no other field; Counts wraps only a ulong, so accessing it cannot forge a managed reference or read out of bounds.</safety>
             [FieldOffset(PaddingHelpers.CACHE_LINE_SIZE)]
             public safe Counts _counts;
+
+            // The time of the last signal that ended a wait, one that a spinning thread claimed or that a parked thread was woken
+            // for (see RecordSignal). It shares the line of the counts, which a thread that claims a signal by spinning has just
+            // updated. Written without synchronization; a lost update, or a torn one on a 32-bit platform, only adds or drops a
+            // sample.
+            /// <safety>This long follows _counts in the padded line and overlaps no other field, so accessing it cannot forge a managed reference or read out of bounds.</safety>
+            [FieldOffset(PaddingHelpers.CACHE_LINE_SIZE + sizeof(ulong))]
+            public safe long _lastSignalTimestamp;
         }
     }
 }
