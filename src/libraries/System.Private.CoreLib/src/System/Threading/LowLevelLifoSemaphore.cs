@@ -38,10 +38,11 @@ namespace System.Threading
         // check is part of registering as a spinner, so threads that start to spin at the same time cannot all pass it. The cap
         // follows what spinning is worth, from the outcomes that the thread pool reports for the first dispatch after a claim (see
         // RecordClaimOutcome), each of which moves the cap by what it is worth:
-        // - A thread that the cap refused is a trial of one more spinner. When a wake ends its park before its spin would have
-        //   ended, and no other thread parked above it meanwhile, its spin would have claimed the signal that the wake is for. If
-        //   the dispatch finds work, the cap steps up by what the spin would have saved, the wake latency times
-        //   SpinnerCapUpWeight, less what it would have cost, the time spun until the signal (see TrialCapStep).
+        // - A thread that the cap refused is a trial of one more spinner. When the wake that ends its park is issued before the
+        //   spin it was refused would have ended, with the limit that the spin had at the refusal, and no other thread parked
+        //   above it meanwhile, the spin might have claimed the signal that the wake is for. If the dispatch finds work, the cap
+        //   steps up by what the spin would have saved, the wake latency times SpinnerCapUpWeight, less what it would have
+        //   cost, the time spun until the signal (see TrialCapStep).
         // - A spin that ran out, and a spin whose claim found no work, wasted the time spun, at most the limit of the spin (a spin
         //   that the thread spent partly descheduled did not waste the time that it was off the processor). The spinners share
         //   the waste, and the cap decides only about the last of them, so the cap steps down by the time spun divided by the cap.
@@ -138,6 +139,10 @@ namespace System.Threading
             // blocker is pushed and read by the thread that pops it to wake it. See TrialCapStep.
             internal long _refusalTimestamp;
 
+            // The limit in scaled microseconds that the spin the spinner cap refused would have had, zero if it did not refuse
+            // one. Written and read with _refusalTimestamp.
+            internal int _refusalSpinLimitScaled;
+
             // The step of the spinner cap, in the fixed point of the cap, that the trial of the refused thread is worth, zero if
             // none. Written before the wake and taken by the woken thread.
             internal int _capStep;
@@ -197,21 +202,26 @@ namespace System.Threading
             return -(int)Math.Clamp((long)wastedScaled * (SpinnerCapOne >> SpinnerCapStepShift) / divisor, 1, int.MaxValue);
         }
 
-        // The step up of the spinner cap that the trial of a refused thread is worth when a wake ends its park arrivalTicks after
-        // the refusal: a spin that had not ended yet, one with the limit that a spin has now, would have claimed the signal that
-        // the wake is for, and saved the wake, worth the wake latency times SpinnerCapUpWeight, for the time spun until then. Zero
-        // for a wake after the spin would have ended. The value and its conversion to the fixed point of the cap use the same
-        // wake latency, so the step is at most one spinner whatever the latency is when the dispatch reports the outcome.
-        private int TrialCapStep(long arrivalTicks)
+        // The step up of the spinner cap that the trial of a refused thread is worth when the wake for its park is issued
+        // arrivalTicks after the refusal, where spinLimitScaled is the limit that the refused spin would have had: a spin that had
+        // not ended yet might have claimed the signal that the wake is for, and saved the wake, worth the wake latency times
+        // SpinnerCapUpWeight, for the time spun until then. The limit that a spin has at the wake does not tell what the refused
+        // spin could have caught, since it may have changed while the thread was parked. Zero for a wake after the spin would
+        // have ended, and for a negative interval, which does not tell when the wake came.
+        private int TrialCapStep(long arrivalTicks, int spinLimitScaled) =>
+            arrivalTicks < 0 ? 0 : TrialCapStep(ToScaledUsec(arrivalTicks), spinLimitScaled, CapStepWakeLatencyScaled());
+
+        // The step for an arrival and a limit in scaled microseconds, zero unless 0 <= arrivalScaled < spinLimitScaled. The value
+        // and its conversion to the fixed point of the cap use the same wake latency, so the step is at most one spinner
+        // whatever the latency is when the dispatch reports the outcome.
+        private static int TrialCapStep(int arrivalScaled, int spinLimitScaled, int wakeLatencyScaled)
         {
-            int arrival = ToScaledUsec(arrivalTicks);
-            if (arrival >= SpinLimitScaled())
+            if (arrivalScaled < 0 || arrivalScaled >= spinLimitScaled)
             {
                 return 0;
             }
 
-            int wakeLatencyScaled = CapStepWakeLatencyScaled();
-            int savedScaled = wakeLatencyScaled * SpinnerCapUpWeight - arrival;
+            int savedScaled = wakeLatencyScaled * SpinnerCapUpWeight - arrivalScaled;
             return savedScaled > 0 ? (int)((long)savedScaled * (SpinnerCapOne >> SpinnerCapStepShift) / wakeLatencyScaled) : 0;
         }
 
@@ -311,7 +321,7 @@ namespace System.Threading
             // caller wants to park the thread.
             MaybeWakeWaiter(counts);
 
-            return WaitAsWaiter(timeoutMs, spinStartTimestamp, refusalTimestamp: 0);
+            return WaitAsWaiter(timeoutMs, spinStartTimestamp, refusalTimestamp: 0, refusalSpinLimitScaled: 0);
         }
 
         // If we have signals and have waiters, we need to make sure at least one is waking.
@@ -369,8 +379,9 @@ namespace System.Threading
             while (HasWaitersToWake(counts));
         }
 
-        // refusalTimestamp is the time the spinner cap refused to let the thread spin before this wait, zero if it did not.
-        private bool WaitAsWaiter(int timeoutMs, long spinStartTimestamp, long refusalTimestamp)
+        // refusalTimestamp is the time the spinner cap refused to let the thread spin before this wait, zero if it did not, and
+        // refusalSpinLimitScaled the limit that the refused spin would have had, zero if there was no refusal.
+        private bool WaitAsWaiter(int timeoutMs, long spinStartTimestamp, long refusalTimestamp, int refusalSpinLimitScaled)
         {
             Debug.Assert(timeoutMs > 0 || timeoutMs == -1);
 
@@ -384,7 +395,7 @@ namespace System.Threading
                 // workers that have not been woken for very long time.
                 // We do not need to reduce the timeout after spurious wakes as that will only result
                 // in workers that are woken spuriously to eventually exit and be replaced by new workers.
-                if (!Block(timeoutMs, spinStartTimestamp, refusalTimestamp))
+                if (!Block(timeoutMs, spinStartTimestamp, refusalTimestamp, refusalSpinLimitScaled))
                 {
                     // Unregister the waiter, but do not decrement wake count, the thread did not observe a wake.
                     _separated._counts.InterlockedDecrementWaiterCount();
@@ -394,6 +405,7 @@ namespace System.Threading
                 // A park after a spurious wake does not follow the spin or the refusal, so its wake tells nothing about them.
                 spinStartTimestamp = 0;
                 refusalTimestamp = 0;
+                refusalSpinLimitScaled = 0;
 
                 // The thread could not obtain work for quite a while. We will require a 4 usec
                 // cooldown before reintroducing the thread. The sleep/wake transition typically
@@ -463,7 +475,7 @@ namespace System.Threading
             MaybeWakeWaiter(counts);
         }
 
-        private bool Block(int timeoutMs, long spinStartTimestamp, long refusalTimestamp)
+        private bool Block(int timeoutMs, long spinStartTimestamp, long refusalTimestamp, int refusalSpinLimitScaled)
         {
             Debug.Assert(timeoutMs >= -1);
 
@@ -495,6 +507,7 @@ namespace System.Threading
                 // Written under the lock, so the thread that pops the blocker to wake it sees the value.
                 blockerNode._spinStartTimestamp = spinStartTimestamp;
                 blockerNode._refusalTimestamp = refusalTimestamp;
+                blockerNode._refusalSpinLimitScaled = refusalSpinLimitScaled;
                 blockerNode._covered = false;
                 if (_blockerStack != null)
                 {
@@ -705,8 +718,9 @@ namespace System.Threading
                     long now = Stopwatch.GetTimestamp();
                     long spinStart = top._spinStartTimestamp;
                     long refusal = top._refusalTimestamp;
+                    int refusalSpinLimitScaled = top._refusalSpinLimitScaled;
                     bool covered = top._covered;
-                    top._capStep = refusal != 0 && !covered ? TrialCapStep(now - refusal) : 0;
+                    top._capStep = refusal != 0 && !covered ? TrialCapStep(now - refusal, refusalSpinLimitScaled) : 0;
                     top._wakeIssuedTimestamp = now;
                     top._blocker.WakeOne();
 

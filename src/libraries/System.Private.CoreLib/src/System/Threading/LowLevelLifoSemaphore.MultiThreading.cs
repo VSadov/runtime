@@ -100,7 +100,8 @@ internal sealed partial class LowLevelLifoSemaphore
                         return false;
                     }
 
-                    return WaitAsWaiter(timeoutMs, spinStartTick, refusalTick);
+                    // A refused thread's trial is judged by the limit that its spin would have had (see TrialCapStep).
+                    return WaitAsWaiter(timeoutMs, spinStartTick, refusalTick, capped ? spinLimitScaled : 0);
                 }
 
                 Backoff.Exponential(collisionCount++);
