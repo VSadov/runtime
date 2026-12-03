@@ -890,14 +890,13 @@ namespace System.Threading
             /// - Move reserves the enqueue end of the destination by setting "Change" on the slot previous to it, and requires the destination
             ///   to be empty. It claims the source slots one at a time, by atomically moving each from "Full" to empty in the next generation,
             ///   so a slot that a concurrent Pop or Enqueue has reserved stops the Move instead of being overwritten.
-            /// - Remove gets exclusive access to the slot that it removes by setting "Change" on it and on the dequeue slot.
+            /// - Remove gets exclusive access to the slot that it removes by setting "Change" on it.
             /// - The enqueue and dequeue ends are updated only when corresponding slots are reserved for changing.
             /// - It is possible, in a case of a contention, to move a wrong slot to the "Change" state.
             ///   (Ex: the slot is no longer previous to an enqueue slot because enqueue index has moved forward)
             ///   When such situation is possible, it can be detected by re-examining the condition after the slot has been moved to "Change" state.
             ///   This kind of contentions are rare and handled by reverting the slot(s) to the original state and performing an appropriate backoff.
             ///   The reverting of failed enqueue slot is done via CAS - in case if the slot has changed the state due to Moving (the new state should win).
-            ///   The reverting of failed dequeue slot is an ordinary write. Since dequeue moves monotonically, it cannot end up in a Moving range.
             ///
             /// </summary>
             [DebuggerDisplay("Count = {Count}")]
@@ -914,9 +913,10 @@ namespace System.Threading
                 ///     This ensures that "Full" slots occupy a contiguous range (not a requirement and is not true for the fifo flavor of the queue)
                 /// "Dequeue" has roughly the same purpose as "Change", but only used on the dequeuing end of the queue.
                 /// This allows us to detect cases where pop has reached the dequeuing end of the segment.
+                /// It is distinct from Full + Change (3), which Enqueue sets on a full prev slot.
                 /// </summary>
                 private const int Change = 2;
-                private const int Dequeue = 3;
+                private const int Dequeue = 4;
 
                 /// <summary>Creates the segment.</summary>
                 /// <param name="length">
@@ -1331,48 +1331,24 @@ namespace System.Threading
                         ref Slot slot = ref this[position];
                         if (slot.Item == callback)
                         {
-                            // lock Dequeue (so that the slot would not be Moved while we are removing)
-                            var deqPosition = _queueEnds.Dequeue;
-                            ref var deqSlot = ref this[deqPosition];
-                            if (Interlocked.CompareExchange(ref deqSlot.SequenceNumber, deqPosition + Change, deqPosition + Full) == deqPosition + Full)
+                            if (Interlocked.CompareExchange(ref slot.SequenceNumber, position + Change, position + Full) == position + Full)
                             {
-                                // lock the slot,
-                                // unless it is the same as Dequeue, in which case we have already locked it
-                                if (position == deqPosition ||
-                                    Interlocked.CompareExchange(ref slot.SequenceNumber, position + Change, position + Full) == position + Full)
+                                // Successfully locked the slot. Check if the item is still there.
+                                if (slot.Item == callback)
                                 {
-                                    // Successfully locked the slot.
-                                    // check if the item is still there
-                                    if (slot.Item == callback)
-                                    {
-                                        slot.Item = null;
-                                        // unlock the slot.
-                                        // must happen after setting slot to null
-                                        Volatile.Write(ref slot.SequenceNumber, position + Full);
-
-                                        // unlock Dequeue (if different) and return success.
-                                        if (position != deqPosition)
-                                        {
-                                            deqSlot.SequenceNumber = deqPosition + Full;
-                                        }
-                                        return true;
-                                    }
-
-                                    // unlock the slot and exit
-                                    if (position != deqPosition)
-                                    {
-                                        slot.SequenceNumber = position + Full;
-                                    }
+                                    slot.Item = null;
+                                    // Unlock the slot; must happen after setting Item to null.
+                                    Volatile.Write(ref slot.SequenceNumber, position + Full);
+                                    return true;
                                 }
 
-                                // unlock Dequeue
-                                deqSlot.SequenceNumber = deqPosition + Full;
+                                Volatile.Write(ref slot.SequenceNumber, position + Full);
                             }
 
                             // lost the item to someone else, will not see it again
                             break;
                         }
-                        else if (slot.SequenceNumber - position > Change)
+                        else if (slot.SequenceNumber - position > Dequeue)
                         {
                             // reached the next gen
                             break;

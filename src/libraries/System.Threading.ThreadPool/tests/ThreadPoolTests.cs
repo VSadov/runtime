@@ -567,6 +567,121 @@ namespace System.Threading.ThreadPools.Tests
             }, SingleProcessorQueueTestOptions(usePerCoreQueue: false)).Dispose();
         }
 
+        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported), nameof(PlatformDetection.IsNotNativeAot))]
+        [MemberData(nameof(TwoBools))]
+        public static void PerCoreWorkQueue_TryRemoveScansPastConcurrentReservations(bool enqueueAdvanced, bool headBeingStolen)
+        {
+            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            const int Change = 2;
+            const int Dequeue = 4;
+
+            object queue = CreatePerCoreWorkStealingQueue();
+            Type queueType = queue.GetType();
+            MethodInfo enqueue = queueType.GetMethod("Enqueue", Flags)!;
+            MethodInfo tryRemove = queueType.GetMethod("TryRemove", Flags)!;
+
+            Task headTask = new Task(static () => { });
+            Task target = new Task(static () => { });
+            Task newer = new Task(static () => { });
+            enqueue.Invoke(queue, new object[] { headTask });
+            enqueue.Invoke(queue, new object[] { target });
+            enqueue.Invoke(queue, new object[] { newer });
+
+            object segment = queueType.GetField("_enqSegment", Flags)!.GetValue(queue)!;
+            Type segmentType = segment.GetType();
+            Array slots = (Array)segmentType.GetField("_slots", Flags)!.GetValue(segment)!;
+            FieldInfo sequenceNumber = slots.GetValue(0)!.GetType().GetField("SequenceNumber", Flags)!;
+
+            if (headBeingStolen)
+            {
+                object headSlot = slots.GetValue(0)!;
+                sequenceNumber.SetValue(headSlot, Dequeue);
+                slots.SetValue(headSlot, 0);
+            }
+
+            // Simulate a concurrent TryEnqueue at position 3 holding prevSlot (slot 2, which is Full with SequenceNumber == 3)
+            // in Full + Change (SequenceNumber == 5, so SequenceNumber - 2 == 3).
+            object prevSlot = slots.GetValue(2)!;
+            sequenceNumber.SetValue(prevSlot, 3 + Change);
+            slots.SetValue(prevSlot, 2);
+
+            if (enqueueAdvanced)
+            {
+                object currentSlot = slots.GetValue(3)!;
+                sequenceNumber.SetValue(currentSlot, 3 + Change);
+                slots.SetValue(currentSlot, 3);
+
+                FieldInfo endsField = segmentType.GetField("_queueEnds", Flags)!;
+                object ends = endsField.GetValue(segment)!;
+                ends.GetType().GetField("Enqueue", Flags)!.SetValue(ends, 4);
+                endsField.SetValue(segment, ends);
+            }
+
+            Assert.True((bool)tryRemove.Invoke(queue, new object[] { target })!);
+            Assert.False((bool)tryRemove.Invoke(queue, new object[] { target })!);
+            if (headBeingStolen)
+            {
+                Assert.False((bool)tryRemove.Invoke(queue, new object[] { headTask })!);
+            }
+            Assert.Same(newer, slots.GetValue(2)!.GetType().GetField("Item", Flags)!.GetValue(slots.GetValue(2)!));
+        }
+
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported), nameof(PlatformDetection.IsNotNativeAot))]
+        public static void PerCoreWorkQueue_TryPopWaitsForInFlightLocalEnqueue()
+        {
+            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            const int Change = 2;
+
+            object queue = CreatePerCoreWorkStealingQueue();
+            Type queueType = queue.GetType();
+            MethodInfo enqueue = queueType.GetMethod("Enqueue", Flags)!;
+            MethodInfo tryPop = queueType.GetMethod("TryPop", Flags)!;
+
+            object first = new object();
+            object second = new object();
+            enqueue.Invoke(queue, new object[] { first });
+            enqueue.Invoke(queue, new object[] { second });
+
+            object segment = queueType.GetField("_enqSegment", Flags)!.GetValue(queue)!;
+            Array slots = (Array)segment.GetType().GetField("_slots", Flags)!.GetValue(segment)!;
+            FieldInfo sequenceNumber = slots.GetValue(1)!.GetType().GetField("SequenceNumber", Flags)!;
+
+            // Simulate a concurrent TryEnqueue at position 2 holding prevSlot (slot 1) in Full + Change.
+            object prevSlot = slots.GetValue(1)!;
+            sequenceNumber.SetValue(prevSlot, 2 + Change);
+            slots.SetValue(prevSlot, 1);
+
+            using ManualResetEventSlim started = new ManualResetEventSlim();
+            using ManualResetEventSlim completed = new ManualResetEventSlim();
+            object? popped = null;
+
+            Thread popper = ThreadTestHelpers.CreateGuardedThread(out Action waitForPopper, () =>
+            {
+                started.Set();
+                popped = tryPop.Invoke(queue, null);
+                completed.Set();
+            });
+            popper.IsBackground = true;
+            popper.Start();
+
+            try
+            {
+                started.CheckedWait();
+                Assert.False(completed.Wait(ExpectedTimeoutMilliseconds));
+            }
+            finally
+            {
+                // Make sure the updated SequenceNumber is published to the spinning popper thread.
+                prevSlot = slots.GetValue(1)!;
+                sequenceNumber.SetValue(prevSlot, 2);
+                slots.SetValue(prevSlot, 1);
+                Interlocked.MemoryBarrier();
+                waitForPopper();
+            }
+
+            Assert.Same(second, popped);
+        }
+
         [ConditionalTheory(typeof(ThreadPoolTests), nameof(IsPerCoreWorkQueueWaitTimeTrackingSupported))]
         [MemberData(nameof(TwoBools))]
         public static void PerCoreWorkQueue_WaitTimeTracking_FlushesBeforeBlocking(bool contended, bool flushBeforeWaiting)
