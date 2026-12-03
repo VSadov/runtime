@@ -682,6 +682,62 @@ namespace System.Threading.ThreadPools.Tests
             Assert.Same(second, popped);
         }
 
+        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported), nameof(PlatformDetection.IsNotNativeAot))]
+        [MemberData(nameof(OneBool))]
+        public static void PerCoreWorkQueue_TryRemoveFindsItemInLinkedUnpublishedSegment(bool olderDequeueSegment)
+        {
+            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+            object queue = CreatePerCoreWorkStealingQueue();
+            object thiefLocalQueue = CreatePerCoreWorkStealingQueue();
+            Type queueType = queue.GetType();
+            FieldInfo enqueueSegmentField = queueType.GetField("_enqSegment", Flags)!;
+            FieldInfo dequeueSegmentField = queueType.GetField("_deqSegment", Flags)!;
+            MethodInfo enqueue = queueType.GetMethod("Enqueue", Flags)!;
+            MethodInfo tryRemove = queueType.GetMethod("TryRemove", Flags)!;
+            MethodInfo trySteal = queueType.GetMethod("TrySteal", Flags)!;
+
+            // Keep thiefLocalQueue nonempty so steals take one item at a time.
+            enqueue.Invoke(thiefLocalQueue, new object[] { new object() });
+
+            int fillerCount = olderDequeueSegment
+                ? 3 * PerCoreQueueInitialSegmentLength + 1
+                : PerCoreQueueInitialSegmentLength + 1;
+            object[] fillers = new object[fillerCount];
+            for (int i = 0; i < fillers.Length; i++)
+            {
+                fillers[i] = new object();
+                enqueue.Invoke(queue, new object[] { fillers[i] });
+            }
+
+            object firstSegment = dequeueSegmentField.GetValue(queue)!;
+            FieldInfo nextSegmentField = firstSegment.GetType().GetField("_nextSegment", Flags)!;
+            object unpublishedPredecessor = olderDequeueSegment
+                ? nextSegmentField.GetValue(firstSegment)!
+                : firstSegment;
+            Assert.NotNull(nextSegmentField.GetValue(unpublishedPredecessor));
+
+            // Simulate a grower paused in EnsureNextSegment after linking _nextSegment and before updating _enqSegment.
+            enqueueSegmentField.SetValue(queue, unpublishedPredecessor);
+
+            Task target = new Task(static () => { });
+            enqueue.Invoke(queue, new object[] { target });
+            Assert.Same(unpublishedPredecessor, enqueueSegmentField.GetValue(queue));
+
+            Assert.True((bool)tryRemove.Invoke(queue, new object[] { target })!);
+            Assert.False((bool)tryRemove.Invoke(queue, new object[] { target })!);
+
+            object[] stealArgs = { thiefLocalQueue, false };
+            foreach (object expected in fillers)
+            {
+                stealArgs[1] = false;
+                Assert.Same(expected, trySteal.Invoke(queue, stealArgs));
+            }
+
+            stealArgs[1] = false;
+            Assert.Null(trySteal.Invoke(queue, stealArgs));
+        }
+
         [ConditionalTheory(typeof(ThreadPoolTests), nameof(IsPerCoreWorkQueueWaitTimeTrackingSupported))]
         [MemberData(nameof(TwoBools))]
         public static void PerCoreWorkQueue_WaitTimeTracking_FlushesBeforeBlocking(bool contended, bool flushBeforeWaiting)

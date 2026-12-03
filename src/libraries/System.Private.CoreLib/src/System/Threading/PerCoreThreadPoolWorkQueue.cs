@@ -850,17 +850,17 @@ namespace System.Threading
             /// </summary>
             internal bool TryRemove(Task callback)
             {
-                var enqSegment = _enqSegment;
+                QueueSegment enqSegment = _enqSegment;
                 if (enqSegment.TryRemove(callback))
                 {
                     return true;
                 }
 
-                for (QueueSegment? segment = _deqSegment;
-                   segment != null && segment != enqSegment;
-                   segment = segment._nextSegment)
+                // Walk to the end of the segment chain, skipping enqSegment rather than stopping at it:
+                // an enqueuer can follow _nextSegment into a new segment before _enqSegment is updated.
+                for (QueueSegment? segment = _deqSegment; segment != null; segment = segment._nextSegment)
                 {
-                    if (segment.TryRemove(callback))
+                    if (segment != enqSegment && segment.TryRemove(callback))
                     {
                         return true;
                     }
