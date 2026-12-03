@@ -324,8 +324,10 @@ namespace System.Threading
                             var newEnq = new QueueSegment(nextSize);
 
                             // Hook up the new enqueue segment.
-                            currentSegment._nextSegment = newEnq;
-                            _enqSegment = newEnq;
+                            // Release _nextSegment so that retiring dequeuers acquiring it observe EnsureFrozenForEnqueues,
+                            // and release _enqSegment so that lock-free enqueuers using newEnq observe _nextSegment.
+                            Volatile.Write(ref currentSegment._nextSegment, newEnq);
+                            Volatile.Write(ref _enqSegment, newEnq);
                         }
                     }
                 }
@@ -363,13 +365,15 @@ namespace System.Threading
             private object? TryDequeueSlow(QueueSegment currentSegment, ref bool missedSteal)
             {
                 object? result;
+                QueueSegment? nextSegment = Volatile.Read(ref currentSegment._nextSegment);
                 while (true)
                 {
                     // At this point we know that this segment has been frozen for additional enqueues. But between
                     // the time that we ran TryDequeue and checked for a next segment,
                     // another item could have been added.  Try to dequeue one more time
                     // to confirm that the segment is indeed empty.
-                    Debug.Assert(currentSegment._nextSegment != null);
+                    // Acquire _nextSegment before this final check so that we observe EnsureFrozenForEnqueues.
+                    Debug.Assert(nextSegment != null);
                     result = currentSegment.TryDequeueThoroughly();
                     if (result != null)
                     {
@@ -380,7 +384,7 @@ namespace System.Threading
                     // Update _deqSegment to point to the next segment in the list, assuming no one's beat us to it.
                     if (currentSegment == _deqSegment)
                     {
-                        Interlocked.CompareExchange(ref _deqSegment, currentSegment._nextSegment, currentSegment);
+                        Interlocked.CompareExchange(ref _deqSegment, nextSegment, currentSegment);
                     }
 
                     currentSegment = _deqSegment;
@@ -394,7 +398,8 @@ namespace System.Threading
 
                     // Check to see whether this segment is the last. If it is, we can consider
                     // this to be a moment-in-time when the queue is empty.
-                    if (currentSegment._nextSegment == null)
+                    nextSegment = Volatile.Read(ref currentSegment._nextSegment);
+                    if (nextSegment == null)
                     {
                         return null;
                     }
@@ -457,9 +462,10 @@ namespace System.Threading
                         {
                             // The sequence number was less than what we needed, which means we cannot return this item.
                             // Check if we have reached Enqueue and return null indicating the segment is in empty state.
-                            // NB: reading stale _frozenForEnqueues is fine - we would just spin once more
-                            var currentEnqueue = _queueEnds.Enqueue;
-                            if (currentEnqueue == position || (_frozenForEnqueues && currentEnqueue == position + FreezeOffset))
+                            // Read _frozenForEnqueues before Enqueue: a set flag guarantees that Enqueue includes FreezeOffset.
+                            bool frozen = Volatile.Read(ref _frozenForEnqueues);
+                            int currentEnqueue = _queueEnds.Enqueue;
+                            if (currentEnqueue == position || (frozen && currentEnqueue == position + FreezeOffset))
                             {
                                 return null;
                             }
@@ -515,8 +521,10 @@ namespace System.Threading
                         else if (diff < Full)
                         {
                             // The slot is not marked Full yet. Check whether the segment is empty or an enqueuer is mid-write.
+                            // Read _frozenForEnqueues before Enqueue: a set flag guarantees that Enqueue includes FreezeOffset.
+                            bool frozen = Volatile.Read(ref _frozenForEnqueues);
                             int currentEnqueue = _queueEnds.Enqueue;
-                            if (currentEnqueue == position || (_frozenForEnqueues && currentEnqueue == position + FreezeOffset))
+                            if (currentEnqueue == position || (frozen && currentEnqueue == position + FreezeOffset))
                             {
                                 return null;
                             }
@@ -598,11 +606,11 @@ namespace System.Threading
                     // flag used to ensure we don't increase the enqueue more than once
                     if (!_frozenForEnqueues)
                     {
-                        // Increase the enqueue by FreezeOffset atomically.
-                        // enqueuing will be impossible after that
-                        // dequeuers would need to dequeue 2 generations to catch up, and they can't
+                        // Increase the enqueue by FreezeOffset atomically before setting the flag,
+                        // so that readers observing _frozenForEnqueues also observe FreezeOffset in Enqueue.
+                        // Enqueuing will be impossible after that; dequeuers would need to dequeue 2 generations to catch up, and they can't.
                         Interlocked.Add(ref _queueEnds.Enqueue, FreezeOffset);
-                        _frozenForEnqueues = true;
+                        Volatile.Write(ref _frozenForEnqueues, true);
                     }
                 }
             }
@@ -712,7 +720,7 @@ namespace System.Threading
 
             private QueueSegment EnsureNextSegment(QueueSegment currentSegment)
             {
-                var nextSegment = currentSegment._nextSegment;
+                QueueSegment? nextSegment = currentSegment._nextSegment;
                 if (nextSegment != null)
                 {
                     return nextSegment;
@@ -723,21 +731,24 @@ namespace System.Threading
                 // and we do not want stampeding enqueuers allocating a lot of new segments when only one will win.
                 lock (_addSegmentLock)
                 {
-                    if (currentSegment._nextSegment == null)
+                    nextSegment = currentSegment._nextSegment;
+                    if (nextSegment == null)
                     {
                         // We determine the new segment's length based on the old length.
                         // In general, we double the size of the segment, to make it less likely
                         // that we'll need to grow again.
                         int nextSize = Math.Min(currentSegment._slots.Length * 2, MaxSegmentLength);
-                        var newEnq = new QueueSegment(nextSize);
+                        nextSegment = new QueueSegment(nextSize);
 
                         // Hook up the new enqueue segment.
-                        currentSegment._nextSegment = newEnq;
-                        _enqSegment = newEnq;
+                        // Release _nextSegment so that retiring thieves acquiring it observe the frozen state,
+                        // and release _enqSegment so that lock-free enqueuers using nextSegment observe _nextSegment.
+                        Volatile.Write(ref currentSegment._nextSegment, nextSegment);
+                        Volatile.Write(ref _enqSegment, nextSegment);
                     }
                 }
 
-                return currentSegment._nextSegment;
+                return nextSegment;
             }
 
             /// <summary>
@@ -766,13 +777,15 @@ namespace System.Threading
             private object? TryStealSlow(WorkStealingQueue localWsQueue, QueueSegment currentSegment, ref bool missedSteal)
             {
                 object? result;
+                QueueSegment? nextSegment = Volatile.Read(ref currentSegment._nextSegment);
                 while (true)
                 {
                     // At this point we know that this segment has been frozen for additional enqueues.
                     // But between the time that we ran TrySteal and checked for a next segment,
                     // another item could have been added.  Try to dequeue one more time
                     // to confirm that the segment is indeed empty.
-                    Debug.Assert(currentSegment._nextSegment != null);
+                    // Acquire _nextSegment before this final check so that we observe the frozen state.
+                    Debug.Assert(nextSegment != null);
 
                     // we must know for sure the segment is quiescent and empty before removing it
                     bool localMissedSteal = false;
@@ -795,7 +808,7 @@ namespace System.Threading
                     // Update _deqSegment to point to the next segment in the list, assuming no one's beat us to it.
                     if (currentSegment == _deqSegment)
                     {
-                        Interlocked.CompareExchange(ref _deqSegment, currentSegment._nextSegment, currentSegment);
+                        Interlocked.CompareExchange(ref _deqSegment, nextSegment, currentSegment);
                     }
 
                     currentSegment = _deqSegment;
@@ -809,7 +822,8 @@ namespace System.Threading
 
                     // Check to see whether this segment is the last. If it is, we can consider
                     // this to be a moment-in-time when the queue is empty.
-                    if (currentSegment._nextSegment == null)
+                    nextSegment = Volatile.Read(ref currentSegment._nextSegment);
+                    if (nextSegment == null)
                     {
                         return null;
                     }
@@ -988,9 +1002,9 @@ namespace System.Threading
                                     if (position - sequenceNumber > 0)
                                     {
                                         // Set Enqueue to throw off anyone else trying to enqueue or pop, unless we have already done that.
-                                        // we need a fence between writing to Enqueue and unlocking, but we unlock with a CAS anyways
+                                        // Release _frozenForEnqueues so readers observing it also observe FreezeOffset in Enqueue.
                                         _queueEnds.Enqueue = position + FreezeOffset;
-                                        _frozenForEnqueues = true;
+                                        Volatile.Write(ref _frozenForEnqueues, true);
                                     }
                                     else
                                     {
@@ -1005,7 +1019,7 @@ namespace System.Threading
                             }
                         }
 
-                        if (_frozenForEnqueues)
+                        if (Volatile.Read(ref _frozenForEnqueues))
                         {
                             return false;
                         }
@@ -1091,7 +1105,7 @@ namespace System.Threading
                         // then we have reached the dequeuing end of the segment.
                         // Note: "Move" may not take all the elements that it wanted, so segment is not definitely empty,
                         //       but it is still a good enough indication that we should start stealing.
-                        if (diff >= 1 + _slotsMask || diff == Dequeue || _frozenForEnqueues ||
+                        if (diff >= 1 + _slotsMask || diff == Dequeue || Volatile.Read(ref _frozenForEnqueues) ||
                             (diff == Change && _queueEnds.Dequeue == position))
                         {
                             return null;
