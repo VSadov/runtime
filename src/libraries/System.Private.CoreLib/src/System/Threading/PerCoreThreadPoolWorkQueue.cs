@@ -959,7 +959,8 @@ namespace System.Threading
                             if (Interlocked.CompareExchange(ref prevSlot.SequenceNumber, position + Change, position) == position)
                             {
                                 // Confirm that enqueue did not change while we were locking the slot.
-                                if (_queueEnds.Enqueue == position)
+                                // Read with acquire semantics so the target slot is not probed ahead of tail validation.
+                                if (Volatile.Read(ref _queueEnds.Enqueue) == position)
                                 {
                                     ref Slot slot = ref this[position];
                                     int sequenceNumber = slot.SequenceNumber;

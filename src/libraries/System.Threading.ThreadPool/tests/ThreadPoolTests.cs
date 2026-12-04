@@ -815,10 +815,11 @@ namespace System.Threading.ThreadPools.Tests
                 }
                 finally
                 {
-                    // Finish committing the simulated move: advance Dequeue to 2 and release slot 0 to next-gen empty.
-                    object ends = endsField.GetValue(segment)!;
-                    ends.GetType().GetField("Dequeue", Flags)!.SetValue(ends, 2);
-                    endsField.SetValue(segment, ends);
+                    // Finish committing the simulated move: advance only Dequeue to 2 in place (without overwriting
+                    // Enqueue via a whole-struct copy) and release slot 0 to next-gen empty.
+                    FieldInfo dequeueField = endsField.FieldType.GetField("Dequeue", Flags)!;
+                    TypedReference endsRef = TypedReference.MakeTypedReference(segment, new[] { endsField });
+                    dequeueField.SetValueDirect(endsRef, 2);
 
                     slot0 = slots.GetValue(0)!;
                     sequenceField.SetValue(slot0, PerCoreQueueInitialSegmentLength);
