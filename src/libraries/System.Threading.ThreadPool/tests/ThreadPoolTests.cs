@@ -505,10 +505,10 @@ namespace System.Threading.ThreadPools.Tests
         }
 
         [ConditionalTheory(typeof(ThreadPoolTests), nameof(IsThreadingAndRemoteExecutorSupportedAndNotNativeAot))]
-        [MemberData(nameof(OneBool))]
-        public static void PerCoreWorkQueue_DequeueTracksInFlightLocalEnqueue(bool enqueueAdvanced)
+        [MemberData(nameof(TwoBools))]
+        public static void PerCoreWorkQueue_DequeueTracksInFlightLocalEnqueue(bool enqueueAdvanced, bool emptyStart)
         {
-            RemoteExecutor.Invoke(static advancedString =>
+            RemoteExecutor.Invoke(static (advancedString, emptyStartString) =>
             {
                 const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
                 const int Change = 2;
@@ -518,10 +518,20 @@ namespace System.Threading.ThreadPools.Tests
                 object segment = localQueue.GetType().GetField("_enqSegment", Flags)!.GetValue(localQueue)!;
                 Type segmentType = segment.GetType();
                 Array slots = (Array)segmentType.GetField("_slots", Flags)!.GetValue(segment)!;
-                object previousSlot = slots.GetValue(slots.Length - 1)!;
-                FieldInfo sequenceNumber = previousSlot.GetType().GetField("SequenceNumber", Flags)!;
-                sequenceNumber.SetValue(previousSlot, slots.Length - 1 + Change);
-                slots.SetValue(previousSlot, slots.Length - 1);
+                FieldInfo sequenceNumber = slots.GetValue(0)!.GetType().GetField("SequenceNumber", Flags)!;
+
+                if (bool.Parse(emptyStartString))
+                {
+                    object slot = slots.GetValue(0)!;
+                    sequenceNumber.SetValue(slot, Change);
+                    slots.SetValue(slot, 0);
+                }
+                else
+                {
+                    object previousSlot = slots.GetValue(slots.Length - 1)!;
+                    sequenceNumber.SetValue(previousSlot, slots.Length - 1 + Change);
+                    slots.SetValue(previousSlot, slots.Length - 1);
+                }
 
                 if (bool.Parse(advancedString))
                 {
@@ -537,7 +547,7 @@ namespace System.Threading.ThreadPools.Tests
                 object[] arguments = { false };
                 Assert.Null(queueType.GetMethod("Dequeue", Flags)!.Invoke(queue, arguments));
                 Assert.True((bool)arguments[0]);
-            }, enqueueAdvanced.ToString(), SingleProcessorQueueTestOptions(usePerCoreQueue: false)).Dispose();
+            }, enqueueAdvanced.ToString(), emptyStart.ToString(), SingleProcessorQueueTestOptions(usePerCoreQueue: false)).Dispose();
         }
 
         [ConditionalFact(typeof(ThreadPoolTests), nameof(IsThreadingAndRemoteExecutorSupportedAndNotNativeAot))]
@@ -736,6 +746,253 @@ namespace System.Threading.ThreadPools.Tests
 
             stealArgs[1] = false;
             Assert.Null(trySteal.Invoke(queue, stealArgs));
+        }
+
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported), nameof(PlatformDetection.IsNotNativeAot))]
+        public static void PerCoreWorkQueue_TryEnqueueWaitsForInFlightMoveBeforeEmptyStart()
+        {
+            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            const int Dequeue = 4;
+
+            FieldInfo localQueueIdxField = typeof(ThreadPool).Assembly
+                .GetType("System.Threading.PerCoreThreadPoolWorkQueue", throwOnError: true)!
+                .GetField("t_localQueueIdx", Flags)!;
+            object savedLocalQueueIdx = localQueueIdxField.GetValue(null)!;
+            try
+            {
+                object queue = CreatePerCoreWorkStealingQueue();
+                object thiefLocalQueue = CreatePerCoreWorkStealingQueue();
+                Type queueType = queue.GetType();
+                MethodInfo enqueue = queueType.GetMethod("Enqueue", Flags)!;
+                MethodInfo tryPop = queueType.GetMethod("TryPop", Flags)!;
+                MethodInfo trySteal = queueType.GetMethod("TrySteal", Flags)!;
+                enqueue.Invoke(thiefLocalQueue, new object[] { new object() });
+
+                object first = new object();
+                object second = new object();
+                enqueue.Invoke(queue, new object[] { first });
+                enqueue.Invoke(queue, new object[] { second });
+
+                object segment = queueType.GetField("_enqSegment", Flags)!.GetValue(queue)!;
+                Type segmentType = segment.GetType();
+                Array slots = (Array)segmentType.GetField("_slots", Flags)!.GetValue(segment)!;
+                FieldInfo itemField = slots.GetValue(0)!.GetType().GetField("Item", Flags)!;
+                FieldInfo sequenceField = slots.GetValue(0)!.GetType().GetField("SequenceNumber", Flags)!;
+                FieldInfo endsField = segmentType.GetField("_queueEnds", Flags)!;
+
+                // Simulate a bulk move from this segment that claimed slot 0 (Dequeue) and slot 1 (next-gen empty)
+                // before advancing _queueEnds.Dequeue from 0 to 2, while _queueEnds.Enqueue is 2.
+                object slot0 = slots.GetValue(0)!;
+                itemField.SetValue(slot0, null);
+                sequenceField.SetValue(slot0, Dequeue);
+                slots.SetValue(slot0, 0);
+
+                object slot1 = slots.GetValue(1)!;
+                itemField.SetValue(slot1, null);
+                sequenceField.SetValue(slot1, 1 + PerCoreQueueInitialSegmentLength);
+                slots.SetValue(slot1, 1);
+
+                object third = new object();
+                using ManualResetEventSlim started = new ManualResetEventSlim();
+                using ManualResetEventSlim completed = new ManualResetEventSlim();
+
+                Thread producer = ThreadTestHelpers.CreateGuardedThread(out Action waitForProducer, () =>
+                {
+                    started.Set();
+                    enqueue.Invoke(queue, new object[] { third });
+                    completed.Set();
+                });
+                producer.IsBackground = true;
+                producer.Start();
+
+                try
+                {
+                    started.CheckedWait();
+                    Assert.False(completed.Wait(ExpectedTimeoutMilliseconds));
+
+                    // Empty-start enqueue must never modify the empty predecessor slot (slot 1).
+                    Assert.Equal(1 + PerCoreQueueInitialSegmentLength, (int)sequenceField.GetValue(slots.GetValue(1)!)!);
+                }
+                finally
+                {
+                    // Finish committing the simulated move: advance Dequeue to 2 and release slot 0 to next-gen empty.
+                    object ends = endsField.GetValue(segment)!;
+                    ends.GetType().GetField("Dequeue", Flags)!.SetValue(ends, 2);
+                    endsField.SetValue(segment, ends);
+
+                    slot0 = slots.GetValue(0)!;
+                    sequenceField.SetValue(slot0, PerCoreQueueInitialSegmentLength);
+                    slots.SetValue(slot0, 0);
+                    Interlocked.MemoryBarrier();
+                    waitForProducer();
+                }
+
+                Assert.Equal(1 + PerCoreQueueInitialSegmentLength, (int)sequenceField.GetValue(slots.GetValue(1)!)!);
+                Assert.Same(third, tryPop.Invoke(queue, null));
+                Assert.Null(trySteal.Invoke(queue, new object[] { thiefLocalQueue, false }));
+            }
+            finally
+            {
+                localQueueIdxField.SetValue(null, savedLocalQueueIdx);
+            }
+        }
+
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported), nameof(PlatformDetection.IsNotNativeAot))]
+        public static void PerCoreWorkQueue_BulkMove_HandlesCapacityAndReservationCases()
+        {
+            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            const int Full = 1;
+            const int Change = 2;
+
+            Type parentQueueType = typeof(ThreadPool).Assembly.GetType(
+                "System.Threading.PerCoreThreadPoolWorkQueue", throwOnError: true)!;
+            FieldInfo localQueueIdxField = parentQueueType.GetField("t_localQueueIdx", Flags)!;
+            object savedLocalQueueIdx = localQueueIdxField.GetValue(null)!;
+
+            Type queueType = parentQueueType.GetNestedType("WorkStealingQueue", Flags)!;
+            MethodInfo enqueue = queueType.GetMethod("Enqueue", Flags)!;
+            MethodInfo trySteal = queueType.GetMethod("TrySteal", Flags)!;
+            MethodInfo tryPop = queueType.GetMethod("TryPop", Flags)!;
+            FieldInfo enqSegmentField = queueType.GetField("_enqSegment", Flags)!;
+
+            static void SetSequence(Array slots, int position, int seq)
+            {
+                int index = position & (slots.Length - 1);
+                object slot = slots.GetValue(index)!;
+                slot.GetType().GetField("SequenceNumber", Flags)!.SetValue(slot, seq);
+                slots.SetValue(slot, index);
+            }
+
+            static int GetSequence(Array slots, int position)
+            {
+                object slot = slots.GetValue(position & (slots.Length - 1))!;
+                return (int)slot.GetType().GetField("SequenceNumber", Flags)!.GetValue(slot)!;
+            }
+
+            void VerifyCase(
+                int count,
+                int expectedMoved,
+                int reserveSourceOffset = -1,
+                bool destinationBusy = false,
+                bool destinationFirstSlotReserved = false,
+                bool destinationMidMove = false,
+                bool sameQueue = false)
+            {
+                object source = CreatePerCoreWorkStealingQueue();
+                object sink = CreatePerCoreWorkStealingQueue();
+                enqueue.Invoke(sink, new object[] { -2 });
+
+                // Grow source past the initial 32-slot segment (and past 64-slot if count > 64) so source is a single rich segment.
+                int setupDrain = count > 64 ? 3 * PerCoreQueueInitialSegmentLength : PerCoreQueueInitialSegmentLength;
+                for (int i = 0; i < setupDrain + count; i++)
+                {
+                    enqueue.Invoke(source, new object[] { i });
+                }
+
+                for (int i = 0; i < setupDrain; i++)
+                {
+                    Assert.Equal(i, (int)trySteal.Invoke(source, new object[] { sink, false })!);
+                }
+
+                object destination = sameQueue ? source : CreatePerCoreWorkStealingQueue();
+                object dstSegment = enqSegmentField.GetValue(destination)!;
+                Array dstSlots = (Array)dstSegment.GetType().GetField("_slots", Flags)!.GetValue(dstSegment)!;
+
+                if (destinationBusy && !sameQueue)
+                {
+                    enqueue.Invoke(destination, new object[] { -1 });
+                }
+                else if (destinationFirstSlotReserved)
+                {
+                    SetSequence(dstSlots, 0, Change);
+                }
+                else if (destinationMidMove)
+                {
+                    for (int i = 0; i < 5; i++)
+                    {
+                        enqueue.Invoke(destination, new object[] { -1 });
+                    }
+                    SetSequence(dstSlots, 4, 4 + PerCoreQueueInitialSegmentLength);
+                }
+
+                object srcSegment = enqSegmentField.GetValue(source)!;
+                Array srcSlots = (Array)srcSegment.GetType().GetField("_slots", Flags)!.GetValue(srcSegment)!;
+                if (reserveSourceOffset >= 0)
+                {
+                    SetSequence(srcSlots, reserveSourceOffset, reserveSourceOffset + Change);
+                }
+
+                object? stolen = trySteal.Invoke(source, new object[] { destination, false });
+                Assert.NotNull(stolen);
+
+                if (reserveSourceOffset >= 0)
+                {
+                    SetSequence(srcSlots, reserveSourceOffset, reserveSourceOffset + Full);
+                }
+
+                if (destinationFirstSlotReserved)
+                {
+                    Assert.Equal(Change, GetSequence(dstSlots, 0));
+                    SetSequence(dstSlots, 0, 0);
+                }
+                else if (destinationMidMove)
+                {
+                    Assert.Equal(4 + PerCoreQueueInitialSegmentLength, GetSequence(dstSlots, 4));
+                    SetSequence(dstSlots, 4, 4 + Full);
+                }
+                else if (!sameQueue && !destinationBusy && expectedMoved == 0)
+                {
+                    Assert.Equal(0, GetSequence(dstSlots, 0));
+                }
+
+                List<int> moved = new List<int>();
+                if (!sameQueue)
+                {
+                    while (tryPop.Invoke(destination, null) is object m)
+                    {
+                        int val = (int)m;
+                        if (val >= 0)
+                        {
+                            moved.Add(val);
+                        }
+                    }
+                }
+                Assert.Equal(expectedMoved, moved.Count);
+
+                List<int> remaining = new List<int>();
+                while (tryPop.Invoke(source, null) is object r)
+                {
+                    remaining.Add((int)r);
+                }
+
+                List<int> all = new List<int>(moved);
+                all.AddRange(remaining);
+                all.Add((int)stolen!);
+                all.Sort();
+
+                Assert.Equal(count, all.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    Assert.Equal(setupDrain + i, all[i]);
+                }
+            }
+
+            try
+            {
+                VerifyCase(count: 40, expectedMoved: 19);
+                VerifyCase(count: 63, expectedMoved: 30);
+                VerifyCase(count: 100, expectedMoved: PerCoreQueueInitialSegmentLength); // Capped at 32-slot destination capacity without wrapping
+                VerifyCase(count: 40, expectedMoved: 0, reserveSourceOffset: 1);
+                VerifyCase(count: 40, expectedMoved: 9, reserveSourceOffset: 10);
+                VerifyCase(count: 40, expectedMoved: 0, destinationBusy: true);
+                VerifyCase(count: 40, expectedMoved: 0, destinationFirstSlotReserved: true);
+                VerifyCase(count: 40, expectedMoved: 0, destinationMidMove: true);
+                VerifyCase(count: 40, expectedMoved: 0, sameQueue: true);
+            }
+            finally
+            {
+                localQueueIdxField.SetValue(null, savedLocalQueueIdx);
+            }
         }
 
         [ConditionalTheory(typeof(ThreadPoolTests), nameof(IsPerCoreWorkQueueWaitTimeTrackingSupported))]

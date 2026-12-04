@@ -890,27 +890,22 @@ namespace System.Threading
             /// - In an empty segment dequeue and enqueue ends point to the same slot. This is also the initial state.
             /// - The enqueue end is never behind the dequeue end.
             /// - Slots in "Full" state form a contiguous range.
-            /// - Pop and Enqueue operation must acquire the access to enqueue slot by atomically moving the previous slot to the "Change" state.
-            ///   Setting the next state can be done via regular write after the Enqueue/Pop is complete and enqueue end is moved appropriately.
+            /// - When the previous slot (p - 1) is "Full", Pop and Enqueue coordinate access to the enqueue end by atomically moving p - 1
+            ///   to "Change" (Full + Change), preventing Pop from rewinding Enqueue while an item is appended.
+            /// - When p - 1 is empty in the next generation and Dequeue == p (an empty segment), Enqueue never modifies p - 1; instead it
+            ///   atomically moves slot p itself from "Empty" to "Change" and revalidates both ends. Because Dequeue is monotonic, Dequeue == p
+            ///   guarantees no full-predecessor Enqueue at p is still active, and leaving empty p - 1 untouched avoids stale rollbacks on a
+            ///   slot that becomes a target slot one wraparound later.
             /// - Steal operation must acquire access to the dequeue slot by atomically moving it to the "Dequeue" state.
             ///   Setting the slot to the next state can be done via regular write. After the Dequeue is complete and dequeue end is moved forward.
             ///
-            ///   To summarize:
-            ///     In a rare case of concurrent Pop and Enqueue, the threads claim the access by setting "Change" state in the same slot.
-            ///     Similarly, concurrent Steals will coordinate the access on the other end of the segment.
-            ///     When the segment shrinks to just 1 element, all Pop/Enqueue/Steal operations would end up using the same coordinating slot.
-            ///     This indirectly guarantees that concurrent Steal and Pop cannot use the same slot and move enqueue/dequeue ends across each other.
-            ///
-            /// - Move reserves the enqueue end of the destination by setting "Change" on the slot previous to it, and requires the destination
-            ///   to be empty. It claims the source slots one at a time, by atomically moving each from "Full" to empty in the next generation,
-            ///   so a slot that a concurrent Pop or Enqueue has reserved stops the Move instead of being overwritten.
+            /// - Move uses the same empty-start rule to claim the first destination slot dstStart as "Change" and revalidates Enqueue == Dequeue == dstStart.
+            ///   It keeps dstStart in "Change" while filling and publishing subsequent destination slots (bounded by destination capacity), and claims
+            ///   source slots one at a time via CAS from "Full" to empty in the next generation. On commit, it publishes destination Enqueue first and
+            ///   then marks dstStart "Full" (or restores dstStart to "Empty" if nothing was copied).
             /// - Remove gets exclusive access to the slot that it removes by setting "Change" on it.
             /// - The enqueue and dequeue ends are updated only when corresponding slots are reserved for changing.
-            /// - It is possible, in a case of a contention, to move a wrong slot to the "Change" state.
-            ///   (Ex: the slot is no longer previous to an enqueue slot because enqueue index has moved forward)
-            ///   When such situation is possible, it can be detected by re-examining the condition after the slot has been moved to "Change" state.
-            ///   This kind of contentions are rare and handled by reverting the slot(s) to the original state and performing an appropriate backoff.
-            ///   The reverting of failed enqueue slot is done via CAS - in case if the slot has changed the state due to Moving (the new state should win).
+            /// - Contention races where a reservation fails validation are rare and handled by restoring the reserved slot's prior state and backing off.
             ///
             /// </summary>
             [DebuggerDisplay("Count = {Count}")]
@@ -957,28 +952,21 @@ namespace System.Threading
                         ref Slot prevSlot = ref this[position - 1];
                         int prevSequenceNumber = prevSlot.SequenceNumber;
 
-                        // check if prev slot is full in the current generation or empty in the next
-                        // otherwise retry - we have some kind of race, most likely the prev item is being stolen
-                        if (prevSequenceNumber == position || prevSequenceNumber == position + _slotsMask)
+                        if (prevSequenceNumber == position)
                         {
-                            // lock the previous slot (so no one could dequeue past us, pop the prev slot or enqueue into the same position)
-                            // NB: once we lock the slot, the segment can not be considered empty by the TrySteal
-                            if (Interlocked.CompareExchange(ref prevSlot.SequenceNumber, prevSequenceNumber + Change, prevSequenceNumber) == prevSequenceNumber)
+                            // prevSlot (position - 1) is Full in the current generation.
+                            // Lock prevSlot so no one can steal past it, pop it, or enqueue into the same position.
+                            if (Interlocked.CompareExchange(ref prevSlot.SequenceNumber, position + Change, position) == position)
                             {
                                 // Confirm that enqueue did not change while we were locking the slot.
-                                // It is not common, but we may see concurrent Enqueue on the same segment.
                                 if (_queueEnds.Enqueue == position)
                                 {
-                                    // Successfully locked prev slot.
-                                    // is the Enqueue slot empty?   (most common path)
                                     ref Slot slot = ref this[position];
                                     int sequenceNumber = slot.SequenceNumber;
                                     if (sequenceNumber == position)
                                     {
-                                        // Noone can use the current slot right now, since its state is Empty and the prev slot is locked.
-                                        // But once we advance Enqueue, the slot can be locked as a prev.
-                                        // We do not want that until we mark the slot as Full. So mark the slot as Changing.
-                                        // It does not need to be a CAS, but must happen before updating the Enqueue end.
+                                        // No empty-start producer or move can touch slot while Dequeue < position, and prevSlot is locked.
+                                        // Mark slot as Changing before advancing Enqueue so the next Enqueue cannot lock it as prevSlot yet.
                                         slot.SequenceNumber = position + Change;
 
                                         // Update Enqueue (must be done before marking the slot as full and after marking the slot as changing)
@@ -994,7 +982,7 @@ namespace System.Threading
 
                                         // Unlock the prev slot
                                         // (must be after marking current as Full, can't allow both current and prev slots be Empty while write is in progress).
-                                        Volatile.Write(ref prevSlot.SequenceNumber, prevSequenceNumber);
+                                        Volatile.Write(ref prevSlot.SequenceNumber, position);
                                         return true;
                                     }
 
@@ -1012,10 +1000,32 @@ namespace System.Threading
                                     }
                                 }
 
-                                // Enqueue changed and we locked a wrong slot.
-                                // Unlock the slot through CAS in case slot was Moved, in such case the new state should win.
-                                // We also use this code path for couple other rare cases (segment is full or being popped) - for simplicity.
-                                Interlocked.CompareExchange(ref prevSlot.SequenceNumber, prevSequenceNumber, prevSequenceNumber + Change);
+                                // Enqueue changed, the segment became full, or the target slot is still finishing a pop.
+                                // Nobody else can modify prevSlot while we hold Full + Change, so a release write restores it.
+                                Volatile.Write(ref prevSlot.SequenceNumber, position);
+                            }
+                        }
+                        else if (prevSequenceNumber == position + _slotsMask && _queueEnds.Dequeue == position)
+                        {
+                            // Empty-start: prevSlot is empty in the next generation and Dequeue has reached position,
+                            // so no full-predecessor producer for position can still exist. Never reserve an empty prevSlot
+                            // (which one generation later becomes a target slot); claim the target slot itself instead.
+                            ref Slot slot = ref this[position];
+                            if (slot.SequenceNumber == position &&
+                                Interlocked.CompareExchange(ref slot.SequenceNumber, position + Change, position) == position)
+                            {
+                                if (_queueEnds.Enqueue == position && _queueEnds.Dequeue == position)
+                                {
+                                    Volatile.Write(ref _queueEnds.Enqueue, position + 1);
+
+                                    slot.Item = item;
+                                    slot.EnqueueTimestamp = enqueueTimestamp;
+
+                                    Volatile.Write(ref slot.SequenceNumber, position + Full);
+                                    return true;
+                                }
+
+                                Volatile.Write(ref slot.SequenceNumber, position);
                             }
                         }
 
@@ -1225,53 +1235,53 @@ namespace System.Threading
                         return this;
                     }
 
-                    // Lock the enqueue end of the other segment by locking its prev slot, similar to TryEnqueue.
-                    // Unlike Enqueue, the prev slot must be empty, so that a rich queue does not get even richer.
+                    // Reserve the first empty slot of the destination using the same empty-start rule as TryEnqueue:
+                    // prevSlot must be empty in the next generation and Dequeue must have reached dstStart before the CAS.
                     int dstStart = other._queueEnds.Enqueue;
-                    ref Slot prevSlot = ref other[dstStart - 1];
-                    int empty = dstStart + other._slotsMask;
-                    int reserved = empty + Change;
-
-                    if (prevSlot.SequenceNumber != empty ||
-                        Interlocked.CompareExchange(ref prevSlot.SequenceNumber, reserved, empty) != empty)
+                    if (other[dstStart - 1].SequenceNumber != dstStart + other._slotsMask ||
+                        other._queueEnds.Dequeue != dstStart)
                     {
                         return this;
                     }
 
-                    // An empty prev slot alone does not show that the destination is empty: a move from the destination can claim
-                    // the slots below its enqueue end, and a pop can retreat next to them, before that move advances the dequeue end.
-                    // The CAS above orders both reads after the reservation. Enqueue is read with acquire semantics, so that the
-                    // first destination slot is not probed ahead of the recheck. Dequeue is only an admission check.
-                    if (Volatile.Read(ref other._queueEnds.Enqueue) != dstStart ||
+                    ref Slot firstDstSlot = ref other[dstStart];
+                    if (firstDstSlot.SequenceNumber != dstStart ||
+                        Interlocked.CompareExchange(ref firstDstSlot.SequenceNumber, dstStart + Change, dstStart) != dstStart)
+                    {
+                        return this;
+                    }
+
+                    // The CAS above orders both cursor reads after the reservation, and the first source-slot CAS in the loop
+                    // orders subsequent destination-slot probes after this check.
+                    if (other._queueEnds.Enqueue != dstStart ||
                         other._queueEnds.Dequeue != dstStart)
                     {
-                        Interlocked.CompareExchange(ref prevSlot.SequenceNumber, empty, reserved);
+                        Volatile.Write(ref firstDstSlot.SequenceNumber, dstStart);
                         return this;
                     }
 
                     int src = deqPosition;
                     int dst = dstStart;
                     int sourceCapacity = _slotsMask + 1;
+                    int maxCopies = Math.Min(count / 2 - 1, other._slotsMask + 1);
                     ref Slot current = ref this[src]; // Already claimed by TrySteal.
 
-                    // Keep one claimed item in hand to return. Copy it only after
-                    // successfully claiming its successor.
-                    for (int remaining = count / 2 - 1; remaining > 0; remaining--)
+                    // Keep one claimed item in hand to return. Copy it only after successfully claiming its successor.
+                    // Bound by other's capacity so the batch never wraps back onto firstDstSlot.
+                    for (int remaining = maxCopies; remaining > 0; remaining--)
                     {
                         ref Slot to = ref other[dst];
                         int nextPos = src + 1;
                         ref Slot next = ref this[nextPos];
                         int full = nextPos + Full;
 
-                        // The "to" slot must be empty (not empty means no more space). It is checked first, so that nothing
-                        // is claimed when there is no room. A plain read is enough: the Enqueue recheck or the previous CAS
-                        // orders it after the tail validation, and the CAS below orders it before "to" is written.
-                        // The successor is claimed with a CAS from Full, so that a Pop or an Enqueue that has reserved it
-                        // (possibly after reading a stale Enqueue) wins, and its reservation is never overwritten.
+                        // firstDstSlot (dst == dstStart) is already held in Change; later slots must be Empty, which requires
+                        // no CAS because holding firstDstSlot in Change keeps other's Dequeue and Enqueue pinned at dstStart.
+                        // The successor is claimed with a CAS from Full so concurrent Pop/Enqueue/Remove reservations win.
                         // Marking the successor empty in the next generation before its item is copied is fine: the slot can
                         // only be reused by an enqueue that wraps around past the dequeue slot, which TrySteal keeps reserved
                         // until the move is complete.
-                        if (to.SequenceNumber != dst ||
+                        if ((dst != dstStart && to.SequenceNumber != dst) ||
                             Interlocked.CompareExchange(ref next.SequenceNumber, nextPos + sourceCapacity, full) != full)
                         {
                             break;
@@ -1280,9 +1290,12 @@ namespace System.Threading
                         to.Item = current.Item;
                         // moved items keep their enqueue time
                         to.EnqueueTimestamp = current.EnqueueTimestamp;
-                        // Note: the following enables "to" for dequeuing, which may immediately happen,
-                        // but not for popping, yet - since the other prev slot is locked.
-                        Volatile.Write(ref to.SequenceNumber, dst + Full);
+                        if (dst != dstStart)
+                        {
+                            // Keep firstDstSlot in Change until commit; interior slots can be marked Full now because
+                            // neither thieves nor poppers can reach them until Enqueue and firstDstSlot are published.
+                            Volatile.Write(ref to.SequenceNumber, dst + Full);
+                        }
                         current.Item = null;
 
                         current = ref next;
@@ -1295,31 +1308,27 @@ namespace System.Threading
                     enqueueTimestamp = current.EnqueueTimestamp;
                     current.Item = null;
 
-                    // advance the other enq, enables enq/pop
-                    // must be done before unlocking other prev slot, or someone could pop prev once unlocked.
-                    // must be done after the enq slot are full, or someone may try locking slots while/before we mark them full.
-                    // Nothing to advance if nothing was moved: the other enq is still dstStart, since its prev slot is locked.
-                    if (dst != dstStart)
-                    {
-                        Volatile.Write(ref other._queueEnds.Enqueue, dst);
-                    }
-
                     // As in TrySteal, the dequeue end can be advanced with a plain write: none of the slots below it can be reused
                     // until TrySteal unlocks the dequeue slot, after the last item has been taken.
                     _queueEnds.Dequeue = src + 1;
 
-                    // unlock other prev slot
-                    // must be after we moved other enq to the next slot, or someone may pop prev and break continuity of full slots.
-                    Volatile.Write(ref prevSlot.SequenceNumber, empty);
-
                     if (dst != dstStart)
                     {
+                        // Publish the destination tail first, then release firstDstSlot as Full.
+                        // Never write other._queueEnds.Enqueue after publishing firstDstSlot, as Pop or Enqueue may immediately change it.
+                        Volatile.Write(ref other._queueEnds.Enqueue, dst);
+                        Volatile.Write(ref firstDstSlot.SequenceNumber, dstStart + Full);
+
                         // The moved items are now in a queue that a worker may have already scanned and found empty,
                         // and no thread request was made for them. Make sure some worker will check the queues again.
                         // The fence is needed to publish the moved items before checking for an outstanding request,
                         // for the same reason as in the fifo TryEnqueue.
                         Interlocked.MemoryBarrier();
                         ThreadPool.EnsureWorkerRequested();
+                    }
+                    else
+                    {
+                        Volatile.Write(ref firstDstSlot.SequenceNumber, dstStart);
                     }
 
                     return result;
