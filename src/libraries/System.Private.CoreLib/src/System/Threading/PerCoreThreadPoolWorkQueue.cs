@@ -572,18 +572,14 @@ namespace System.Threading
                         if (sequenceNumber == position)
                         {
                             // Reserve the slot for Enqueuing.
+                            // The CAS orders _queueEnds.Enqueue before EnsureWorkerRequested()'s request-flag check;
+                            // if a dequeuer observes the advanced Enqueue before the Full release below, TryDequeue
+                            // retries briefly and sets missedSteal so another scan is requested.
                             if (Interlocked.CompareExchange(ref _queueEnds.Enqueue, position + 1, position) == position)
                             {
                                 slot.Item = item;
                                 slot.EnqueueTimestamp = enqueueTimestamp;
                                 Volatile.Write(ref slot.SequenceNumber, position + Full);
-                                // NB: Volatile.Write would be sufficient as the queue end update makes the queue not empty.
-                                // But we would need to spin in Dequeue until item appears and current thread could be preempted,
-                                // or implement some kind of "missed steal" scheme.
-                                // With the memory barrier we wait for publishing of the item before checking if a thread is invited,
-                                // thus dequeuer can treat seeing an old sequence number as "item is not there".
-                                // However, another enqueuer would still need to wait for the sequence number to change.
-                                Interlocked.MemoryBarrier();
                                 return true;
                             }
                         }
@@ -970,8 +966,9 @@ namespace System.Threading
                                         // Mark slot as Changing before advancing Enqueue so the next Enqueue cannot lock it as prevSlot yet.
                                         slot.SequenceNumber = position + Change;
 
-                                        // Update Enqueue (must be done before marking the slot as full and after marking the slot as changing)
-                                        Volatile.Write(ref _queueEnds.Enqueue, position + 1);
+                                        // Update Enqueue before marking the slot as Full; the CAS above orders this store
+                                        // after the claim and the Full release below publishes it (readers seeing Enqueue early spin).
+                                        _queueEnds.Enqueue = position + 1;
 
                                         // Fill the slot (must be done before the slot is marked as Full, ordering with above writes is unimportant)
                                         slot.Item = item;
@@ -1017,7 +1014,8 @@ namespace System.Threading
                             {
                                 if (_queueEnds.Enqueue == position && _queueEnds.Dequeue == position)
                                 {
-                                    Volatile.Write(ref _queueEnds.Enqueue, position + 1);
+                                    // Ordered after the CAS above and published by the Full release below.
+                                    _queueEnds.Enqueue = position + 1;
 
                                     slot.Item = item;
                                     slot.EnqueueTimestamp = enqueueTimestamp;
@@ -1322,8 +1320,7 @@ namespace System.Threading
 
                         // The moved items are now in a queue that a worker may have already scanned and found empty,
                         // and no thread request was made for them. Make sure some worker will check the queues again.
-                        // The fence is needed to publish the moved items before checking for an outstanding request,
-                        // for the same reason as in the fifo TryEnqueue.
+                        // Publish the moved items before checking for an outstanding request.
                         Interlocked.MemoryBarrier();
                         ThreadPool.EnsureWorkerRequested();
                     }
