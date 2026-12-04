@@ -1174,13 +1174,14 @@ namespace System.Threading
 
                                 object? item;
                                 uint enqueueTimestamp;
+                                bool copiedAny = false;
 
                                 // if we have a local queue (it is likely that we have it and that it is empty),
                                 // and if the queue we are stealing from is "rich", try stealing half its items.
                                 var enqPos = _queueEnds.Enqueue;
                                 if (enqPos - position < MoveThreshold ||
                                     // "this" is a sentinel for a failed Move attempt
-                                    (item = TryMoveTo(localWsQueue._enqSegment, position, enqPos, out enqueueTimestamp)) == this)
+                                    (item = TryMoveTo(localWsQueue._enqSegment, position, enqPos, out enqueueTimestamp, out copiedAny)) == this)
                                 {
                                     // Move did not work out, so just take the item that we have reserved.
                                     _queueEnds.Dequeue = position + 1;
@@ -1189,8 +1190,19 @@ namespace System.Threading
                                     slot.Item = null;
                                 }
 
-                                // unlock the slot for enqueuing by making the slot empty in the next generation
+                                // Unlock the slot for enqueuing by making it empty in the next generation.
+                                // Done before EnsureWorkerRequested so a wrapping producer on this segment does not see
+                                // the old reservation and freeze the segment while worker notification runs.
                                 Volatile.Write(ref slot.SequenceNumber, position + 1 + _slotsMask);
+
+                                if (copiedAny)
+                                {
+                                    // The moved items are now in a queue that a worker may have already scanned and found empty,
+                                    // and no thread request was made for them. Make sure some worker will check the queues again.
+                                    // No extra full fence is needed: firstDstSlot was claimed via CAS, so a concurrent scan of
+                                    // the destination sees at least Change (which sets missedSteal) or Full.
+                                    ThreadPool.EnsureWorkerRequested();
+                                }
 
                                 if (item == null)
                                 {
@@ -1222,9 +1234,10 @@ namespace System.Threading
                 /// except for the last one, which is returned along with its <paramref name="enqueueTimestamp"/>.
                 /// Returns "this" if the move did not happen.
                 /// </summary>
-                internal object? TryMoveTo(QueueSegment other, int deqPosition, int enqPosition, out uint enqueueTimestamp)
+                internal object? TryMoveTo(QueueSegment other, int deqPosition, int enqPosition, out uint enqueueTimestamp, out bool copiedAny)
                 {
                     enqueueTimestamp = 0;
+                    copiedAny = false;
 
                     // Mask the count in case the segment is frozen and enqueue is inflated.
                     // Recheck after masking. The outer check does not mask for simplicity.
@@ -1317,12 +1330,7 @@ namespace System.Threading
                         // Never write other._queueEnds.Enqueue after publishing firstDstSlot, as Pop or Enqueue may immediately change it.
                         Volatile.Write(ref other._queueEnds.Enqueue, dst);
                         Volatile.Write(ref firstDstSlot.SequenceNumber, dstStart + Full);
-
-                        // The moved items are now in a queue that a worker may have already scanned and found empty,
-                        // and no thread request was made for them. Make sure some worker will check the queues again.
-                        // Publish the moved items before checking for an outstanding request.
-                        Interlocked.MemoryBarrier();
-                        ThreadPool.EnsureWorkerRequested();
+                        copiedAny = true;
                     }
                     else
                     {

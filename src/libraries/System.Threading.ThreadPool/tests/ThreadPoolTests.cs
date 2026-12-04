@@ -874,6 +874,7 @@ namespace System.Threading.ThreadPools.Tests
                 int count,
                 int expectedMoved,
                 int reserveSourceOffset = -1,
+                int removeSourceOffset = -1,
                 bool destinationBusy = false,
                 bool destinationFirstSlotReserved = false,
                 bool destinationMidMove = false,
@@ -922,6 +923,13 @@ namespace System.Threading.ThreadPools.Tests
                 {
                     SetSequence(srcSlots, reserveSourceOffset, reserveSourceOffset + Change);
                 }
+                if (removeSourceOffset >= 0)
+                {
+                    int idx = removeSourceOffset & (srcSlots.Length - 1);
+                    object slot = srcSlots.GetValue(idx)!;
+                    slot.GetType().GetField("Item", Flags)!.SetValue(slot, null);
+                    srcSlots.SetValue(slot, idx);
+                }
 
                 object? stolen = trySteal.Invoke(source, new object[] { destination, false });
                 Assert.NotNull(stolen);
@@ -969,6 +977,10 @@ namespace System.Threading.ThreadPools.Tests
                 List<int> all = new List<int>(moved);
                 all.AddRange(remaining);
                 all.Add((int)stolen!);
+                if (removeSourceOffset >= 0)
+                {
+                    all.Add(setupDrain + removeSourceOffset);
+                }
                 all.Sort();
 
                 Assert.Equal(count, all.Count);
@@ -983,6 +995,7 @@ namespace System.Threading.ThreadPools.Tests
                 VerifyCase(count: 40, expectedMoved: 19);
                 VerifyCase(count: 63, expectedMoved: 30);
                 VerifyCase(count: 100, expectedMoved: PerCoreQueueInitialSegmentLength); // Capped at 32-slot destination capacity without wrapping
+                VerifyCase(count: 40, expectedMoved: 19, removeSourceOffset: 19); // Tombstone as returned item still notifies and steals next
                 VerifyCase(count: 40, expectedMoved: 0, reserveSourceOffset: 1);
                 VerifyCase(count: 40, expectedMoved: 9, reserveSourceOffset: 10);
                 VerifyCase(count: 40, expectedMoved: 0, destinationBusy: true);
