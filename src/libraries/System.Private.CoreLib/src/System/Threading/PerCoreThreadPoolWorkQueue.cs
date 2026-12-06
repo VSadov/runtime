@@ -1541,10 +1541,15 @@ namespace System.Threading
             if (_loggingEnabled && FrameworkEventSource.Log.IsEnabled())
                 FrameworkEventSource.Log.ThreadPoolEnqueueWorkObject(callback);
 
-            uint localQueueIdx;
-            if (forceGlobal || (localQueueIdx = t_localQueueIdx) == 0)
+            uint localQueueIdx = t_localQueueIdx;
+            if (forceGlobal || localQueueIdx == 0)
             {
                 GetOrAddFifoQueue().Enqueue(callback);
+
+                if (localQueueIdx == 0)
+                {
+                    ThreadPool.NotifyExternalWorkItemQueued();
+                }
             }
             else
             {
@@ -1589,6 +1594,7 @@ namespace System.Threading
             }
 
             shortestQueue.Enqueue(workItem);
+            ThreadPool.NotifyExternalWorkItemQueued();
             ThreadPool.EnsureWorkerRequested();
         }
 
