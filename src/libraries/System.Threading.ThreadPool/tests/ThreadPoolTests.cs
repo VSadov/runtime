@@ -1016,6 +1016,7 @@ namespace System.Threading.ThreadPools.Tests
         [InlineData(64, 8)]
         [InlineData(128, 8)]
         [InlineData(128, 1)]
+        [InlineData(1, 1)]
         public static void PerCoreWorkQueue_ActiveMasksAndMayHaveItems_TransitionsCorrectly(int processorCount, int fifoQueuesPerCores)
         {
             RemoteInvokeOptions options = new RemoteInvokeOptions();
@@ -1088,12 +1089,12 @@ namespace System.Threading.ThreadPools.Tests
                 }
 
                 Assert.Equal(0UL, ReadWsMask());
-                Assert.False((bool)hasActiveWs.Invoke(queue, new object[] { wsQueues })!);
+                Assert.False((bool)hasActiveWs.Invoke(queue, null)!);
 
                 object wsQueue = getOrAddWsq.Invoke(queue, null)!;
                 MethodInfo wsEnqueue = wsQueue.GetType().GetMethod("Enqueue", Flags)!;
                 Assert.NotEqual(0UL, ReadWsMask());
-                Assert.True((bool)hasActiveWs.Invoke(queue, new object[] { wsQueues })!);
+                Assert.True((bool)hasActiveWs.Invoke(queue, null)!);
 
                 object firstWsItem = new object();
                 wsEnqueue.Invoke(wsQueue, new object[] { firstWsItem, false });
@@ -1105,7 +1106,7 @@ namespace System.Threading.ThreadPools.Tests
                 }
 
                 Assert.Equal(0UL, ReadWsMask());
-                Assert.False((bool)hasActiveWs.Invoke(queue, new object[] { wsQueues })!);
+                Assert.False((bool)hasActiveWs.Invoke(queue, null)!);
 
                 FieldInfo workerLocalsField = queueType.GetField("t_workerLocals", Flags)!;
                 Type workerLocalsType = queueType.GetNestedType("WorkerThreadLocals", Flags)!;
@@ -1142,8 +1143,9 @@ namespace System.Threading.ThreadPools.Tests
 
                         Assert.Equal(0UL, ReadWsMask());
                     }
-                    else
+                    else if (ffQueues.Length > 1)
                     {
+                        // A lone FIFO queue is dequeued without scavenging WS bits.
                         getOrAddWsq.Invoke(queue, null);
                         Assert.NotEqual(0UL, ReadWsMask());
 

@@ -1626,7 +1626,6 @@ namespace System.Threading
         internal readonly WorkStealingQueue[] _WorkStealingQueues;
         internal readonly FifoWorkQueue[] _FifoQueues;
         private readonly int _fifoShift;
-        private bool _hasAnyWsQueue;
         private bool _hasAnyWorkerFifo;
         private PaddedActiveMasks _activeMasks;
 
@@ -1834,11 +1833,7 @@ namespace System.Threading
             var queues = _WorkStealingQueues;
             var index = GetPreferredIndexForQueues(queues);
             var result = queues[index] ?? EnsureWorkStealingQueue(index);
-            if (queues.Length > 1)
-            {
-                MarkWsqActive(result);
-            }
-
+            MarkWsqActive(result);
             return result;
         }
 
@@ -1848,12 +1843,7 @@ namespace System.Threading
             var newQueue = new WorkStealingQueue(index);
             Interlocked.CompareExchange(ref _WorkStealingQueues[index], newQueue, null!);
             WorkStealingQueue queue = _WorkStealingQueues[index];
-            Volatile.Write(ref _hasAnyWsQueue, true);
-            if (_WorkStealingQueues.Length > 1)
-            {
-                MarkWsqActive(queue);
-            }
-
+            MarkWsqActive(queue);
             return queue;
         }
 
@@ -1882,15 +1872,8 @@ namespace System.Threading
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static int GetPreferredIndexForQueues(System.Array queues)
-        {
-            if (queues.Length == 1)
-            {
-                return 0;
-            }
-
-            return GetCurrentProcessorId() & (queues.Length - 1);
-        }
+        internal static int GetPreferredIndexForQueues(System.Array queues) =>
+            GetCurrentProcessorId() & (queues.Length - 1);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void MarkFifoActive(FifoWorkQueue ffQueue)
@@ -1960,33 +1943,21 @@ namespace System.Threading
                 else
                 {
                     WorkStealingQueue[] wsQueues = _WorkStealingQueues;
-                    int idx;
-                    if (wsQueues.Length == 1)
-                    {
-                        idx = 0;
-                    }
-                    else
-                    {
 #if TARGET_WINDOWS
-                        int cpuId = GetCurrentProcessorId();
-                        locals.turnCpuId = cpuId;
+                    int cpuId = GetCurrentProcessorId();
+                    locals.turnCpuId = cpuId;
 #else
-                        int cpuId = locals.turnCpuId;
-                        if (cpuId < 0)
-                        {
-                            locals.turnCpuId = cpuId = GetCurrentProcessorId();
-                        }
-#endif
-                        idx = cpuId & (wsQueues.Length - 1);
+                    int cpuId = locals.turnCpuId;
+                    if (cpuId < 0)
+                    {
+                        locals.turnCpuId = cpuId = GetCurrentProcessorId();
                     }
-
+#endif
+                    int idx = cpuId & (wsQueues.Length - 1);
                     WorkStealingQueue localQueue = wsQueues[idx] ?? EnsureWorkStealingQueue(idx);
                     locals.localQueueIdx = localQueue._queueIndex + 1;
                     localQueue.Enqueue(callback, isSingle);
-                    if (wsQueues.Length > 1)
-                    {
-                        MarkWsqActive(localQueue);
-                    }
+                    MarkWsqActive(localQueue);
                 }
             }
             else
@@ -2098,8 +2069,7 @@ namespace System.Threading
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool HasActiveWsQueues(WorkStealingQueue[] wsQueues) =>
-            wsQueues.Length == 1 ? Volatile.Read(ref _hasAnyWsQueue) : Volatile.Read(ref _activeMasks.Ws) != 0;
+        private bool HasActiveWsQueues() => Volatile.Read(ref _activeMasks.Ws) != 0;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static uint GetSmallFifoNonEmptyMask(FifoWorkQueue[] ffQueues)
@@ -2120,13 +2090,13 @@ namespace System.Threading
         internal object? Dequeue(WorkerThreadLocals? locals, bool inLoop, ref bool missedSteal)
         {
             WorkStealingQueue[] wsQueues = _WorkStealingQueues;
-            if (!HasActiveWsQueues(wsQueues))
+            if (!HasActiveWsQueues())
             {
                 FifoWorkQueue[] ffQueues = _FifoQueues;
                 if (ffQueues.Length == 1)
                 {
                     object? singleItem = ffQueues[0].MayHaveItems() ? ffQueues[0].TryDequeue(ref missedSteal) : null;
-                    if (singleItem is not null || !HasActiveWsQueues(wsQueues))
+                    if (singleItem is not null || !HasActiveWsQueues())
                     {
                         return singleItem;
                     }
@@ -2134,7 +2104,7 @@ namespace System.Threading
                 else if (ffQueues.Length <= SmallFifoThreshold)
                 {
                     object? smallItem = ScanSmallFifo(locals, ffQueues, ref missedSteal);
-                    if (smallItem is not null || !HasActiveWsQueues(wsQueues))
+                    if (smallItem is not null || !HasActiveWsQueues())
                     {
                         return smallItem;
                     }
@@ -2144,7 +2114,7 @@ namespace System.Threading
                     ulong fifoMask = Volatile.Read(ref _activeMasks.Fifo);
                     if (fifoMask == 0)
                     {
-                        return HasActiveWsQueues(wsQueues)
+                        return HasActiveWsQueues()
                             ? DequeueAllCore(locals, localWsQueue: null, localWsqIdx: 0, inLoop, ref missedSteal)
                             : null;
                     }
@@ -2155,7 +2125,7 @@ namespace System.Threading
                         if (ffQueue.MayHaveItems())
                         {
                             object? item = ffQueue.TryDequeue(ref missedSteal);
-                            if (item is not null || !HasActiveWsQueues(wsQueues))
+                            if (item is not null || !HasActiveWsQueues())
                             {
                                 return item;
                             }
@@ -2167,33 +2137,26 @@ namespace System.Threading
             }
 
             int cpuId;
-            if (wsQueues.Length == 1)
+#if TARGET_WINDOWS
+            cpuId = GetCurrentProcessorId();
+            if (locals is not null)
             {
-                cpuId = 0;
+                locals.turnCpuId = cpuId;
+            }
+#else
+            if (inLoop && locals is not null && locals.turnCpuId >= 0)
+            {
+                cpuId = locals.turnCpuId;
             }
             else
             {
-#if TARGET_WINDOWS
                 cpuId = GetCurrentProcessorId();
                 if (locals is not null)
                 {
                     locals.turnCpuId = cpuId;
                 }
-#else
-                if (inLoop && locals is not null && locals.turnCpuId >= 0)
-                {
-                    cpuId = locals.turnCpuId;
-                }
-                else
-                {
-                    cpuId = GetCurrentProcessorId();
-                    if (locals is not null)
-                    {
-                        locals.turnCpuId = cpuId;
-                    }
-                }
-#endif
             }
+#endif
 
             int localWsqIdx = cpuId & (wsQueues.Length - 1);
             WorkStealingQueue? localWsQueue = wsQueues[localWsqIdx];
@@ -2204,7 +2167,7 @@ namespace System.Threading
                 if (workItem is not null)
                 {
 #if !TARGET_WINDOWS
-                    if (inLoop && locals is not null && wsQueues.Length > 1 && (++locals.inLoopCount & 31) == 0)
+                    if (inLoop && locals is not null && (++locals.inLoopCount & 31) == 0)
                     {
                         locals.turnCpuId = GetCurrentProcessorId();
                     }
@@ -2214,7 +2177,7 @@ namespace System.Threading
             }
 
 #if !TARGET_WINDOWS
-            if (inLoop && locals is not null && wsQueues.Length > 1)
+            if (inLoop && locals is not null)
             {
                 cpuId = GetCurrentProcessorId();
                 locals.turnCpuId = cpuId;
@@ -2333,7 +2296,7 @@ namespace System.Threading
                 int cpuId = locals is not null ? locals.turnCpuId : -1;
                 if (cpuId < 0)
                 {
-                    cpuId = _WorkStealingQueues.Length == 1 ? 0 : GetCurrentProcessorId();
+                    cpuId = GetCurrentProcessorId();
                     if (locals is not null)
                     {
                         locals.turnCpuId = cpuId;
@@ -2377,11 +2340,6 @@ namespace System.Threading
         private void MaybeScavengeWsBitOnFifoHit(WorkerThreadLocals? locals)
         {
             WorkStealingQueue[] wsQueues = _WorkStealingQueues;
-            if (wsQueues.Length <= 1)
-            {
-                return;
-            }
-
             ulong wsMask = Volatile.Read(ref _activeMasks.Ws);
             if (wsMask == 0)
             {
@@ -2499,7 +2457,7 @@ namespace System.Threading
                             int cpuId = locals is not null ? locals.turnCpuId : -1;
                             if (cpuId < 0)
                             {
-                                cpuId = _WorkStealingQueues.Length == 1 ? 0 : GetCurrentProcessorId();
+                                cpuId = GetCurrentProcessorId();
                                 if (locals is not null)
                                 {
                                     locals.turnCpuId = cpuId;
@@ -2564,22 +2522,6 @@ namespace System.Threading
             }
 
             WorkStealingQueue[] wsQueues = _WorkStealingQueues;
-            if (wsQueues.Length == 1)
-            {
-                if (Volatile.Read(ref _hasAnyWsQueue))
-                {
-                    localWsQueue ??= wsQueues[0];
-                    if (localWsQueue is not null)
-                    {
-                        workItem = localWsQueue.TrySteal(this, 0, ref localWsQueue, ref missedSteal);
-                        RecordLocalQueue(locals, localWsQueue);
-                        return workItem;
-                    }
-                }
-
-                return null;
-            }
-
             ulong wsMask = Volatile.Read(ref _activeMasks.Ws);
             if (wsMask != 0)
             {
@@ -2913,13 +2855,13 @@ namespace System.Threading
         private object? DequeueDeferringLoneItems(WorkerThreadLocals locals, bool deferFifo, bool deferWsq, ref bool missedSteal)
         {
             WorkStealingQueue[] wsQueues = _WorkStealingQueues;
-            bool hasActiveWs = HasActiveWsQueues(wsQueues);
+            bool hasActiveWs = HasActiveWsQueues();
             int cpuId = -1;
             int localWsqIdx = 0;
             WorkStealingQueue? localWsQueue = null;
             if (hasActiveWs || s_fifoScanFromCurrentQueue)
             {
-                cpuId = wsQueues.Length == 1 ? 0 : GetCurrentProcessorId();
+                cpuId = GetCurrentProcessorId();
                 locals.turnCpuId = cpuId;
                 localWsqIdx = cpuId & (wsQueues.Length - 1);
                 if (hasActiveWs)
@@ -3055,60 +2997,57 @@ namespace System.Threading
                 }
             }
 
-            if (wsQueues.Length > 1)
+            ulong wsMask = Volatile.Read(ref _activeMasks.Ws);
+            if (wsMask != 0)
             {
-                ulong wsMask = Volatile.Read(ref _activeMasks.Ws);
-                if (wsMask != 0)
+                if (cpuId < 0)
                 {
-                    if (cpuId < 0)
-                    {
-                        cpuId = GetCurrentProcessorId();
-                        locals.turnCpuId = cpuId;
-                        localWsqIdx = cpuId & (wsQueues.Length - 1);
-                        localWsQueue = wsQueues[localWsqIdx];
-                    }
+                    cpuId = GetCurrentProcessorId();
+                    locals.turnCpuId = cpuId;
+                    localWsqIdx = cpuId & (wsQueues.Length - 1);
+                    localWsQueue = wsQueues[localWsqIdx];
+                }
 
-                    if (wsQueues.Length <= 64)
+                if (wsQueues.Length <= 64)
+                {
+                    if ((wsMask & (wsMask - 1)) == 0)
                     {
-                        if ((wsMask & (wsMask - 1)) == 0)
+                        int idx = (int)ulong.TrailingZeroCount(wsMask);
+                        WorkStealingQueue? wsQueue = wsQueues[idx];
+                        if (wsQueue is not null && !(deferWsq && idx != localWsqIdx && TryDeferLoneWsq(locals, wsQueue, ref deferredCount)))
                         {
-                            int idx = (int)ulong.TrailingZeroCount(wsMask);
-                            WorkStealingQueue? wsQueue = wsQueues[idx];
-                            if (wsQueue is not null && !(deferWsq && idx != localWsqIdx && TryDeferLoneWsq(locals, wsQueue, ref deferredCount)))
-                            {
-                                workItem = TryStealWsMaskItem(wsQueue, localWsqIdx, ref localWsQueue, wsMask, (start & EntryWsClearSampleMask) == 0, ref missedSteal);
-                            }
-                        }
-                        else
-                        {
-                            bool wsTryClear = (start & EntryWsClearSampleMask) == 0;
-                            ulong rotated = PrepareMaskWalk(wsMask, start, out int rot, out bool reverse);
-                            do
-                            {
-                                int idx = PopNextActiveBit(ref rotated, rot, reverse);
-                                WorkStealingQueue? wsQueue = wsQueues[idx];
-                                if (wsQueue is not null)
-                                {
-                                    if (deferWsq && idx != localWsqIdx && TryDeferLoneWsq(locals, wsQueue, ref deferredCount))
-                                    {
-                                        continue;
-                                    }
-
-                                    workItem = TryStealWsMaskItem(wsQueue, localWsqIdx, ref localWsQueue, 1UL << idx, wsTryClear, ref missedSteal);
-                                    if (workItem is not null)
-                                    {
-                                        goto DoneScan;
-                                    }
-                                }
-                            } while (rotated != 0);
+                            workItem = TryStealWsMaskItem(wsQueue, localWsqIdx, ref localWsQueue, wsMask, (start & EntryWsClearSampleMask) == 0, ref missedSteal);
                         }
                     }
                     else
                     {
-                        bool multiWs = (wsMask & (wsMask - 1)) != 0;
-                        bool wsTryClear = (start & (multiWs ? EntryWsClearSampleMask : DispatchEntryClearMask)) == 0;
-                        workItem = DequeueWsLargeCore(locals, wsQueues, wsMask, localWsqIdx, start, wsTryClear, deferWsq, ref deferredCount, ref localWsQueue, ref missedSteal);
+                        bool wsTryClear = (start & EntryWsClearSampleMask) == 0;
+                        ulong rotated = PrepareMaskWalk(wsMask, start, out int rot, out bool reverse);
+                        do
+                        {
+                            int idx = PopNextActiveBit(ref rotated, rot, reverse);
+                            WorkStealingQueue? wsQueue = wsQueues[idx];
+                            if (wsQueue is not null)
+                            {
+                                if (deferWsq && idx != localWsqIdx && TryDeferLoneWsq(locals, wsQueue, ref deferredCount))
+                                {
+                                    continue;
+                                }
+
+                                workItem = TryStealWsMaskItem(wsQueue, localWsqIdx, ref localWsQueue, 1UL << idx, wsTryClear, ref missedSteal);
+                                if (workItem is not null)
+                                {
+                                    goto DoneScan;
+                                }
+                            }
+                        } while (rotated != 0);
                     }
+                }
+                else
+                {
+                    bool multiWs = (wsMask & (wsMask - 1)) != 0;
+                    bool wsTryClear = (start & (multiWs ? EntryWsClearSampleMask : DispatchEntryClearMask)) == 0;
+                    workItem = DequeueWsLargeCore(locals, wsQueues, wsMask, localWsqIdx, start, wsTryClear, deferWsq, ref deferredCount, ref localWsQueue, ref missedSteal);
                 }
             }
 
@@ -3125,7 +3064,7 @@ namespace System.Threading
             {
                 if (workItem is null && cpuId < 0)
                 {
-                    cpuId = wsQueues.Length == 1 ? 0 : GetCurrentProcessorId();
+                    cpuId = GetCurrentProcessorId();
                     locals.turnCpuId = cpuId;
                     localWsqIdx = cpuId & (wsQueues.Length - 1);
                     localWsQueue = wsQueues[localWsqIdx];
@@ -3372,7 +3311,7 @@ namespace System.Threading
             locals.turnCpuId = -1;
             bool deferFifo = false;
             bool deferWsq = false;
-            if (workQueue._WorkStealingQueues.Length > 1 && !Environment.IsSingleProcessor)
+            if (!Environment.IsSingleProcessor)
             {
                 FifoWorkQueue[] ffQueues = workQueue._FifoQueues;
                 deferFifo = Volatile.Read(ref workQueue._hasAnyWorkerFifo) &&
