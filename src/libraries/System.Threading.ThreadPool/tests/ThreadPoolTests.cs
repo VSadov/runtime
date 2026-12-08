@@ -544,9 +544,9 @@ namespace System.Threading.ThreadPools.Tests
                     endsField.SetValue(segment, ends);
                 }
 
-                object[] arguments = { false };
+                object?[] arguments = { null, false, false };
                 Assert.Null(queueType.GetMethod("Dequeue", Flags)!.Invoke(queue, arguments));
-                Assert.True((bool)arguments[0]);
+                Assert.True((bool)arguments[2]!);
             }, enqueueAdvanced.ToString(), emptyStart.ToString(), SingleProcessorQueueTestOptions(usePerCoreQueue: false)).Dispose();
         }
 
@@ -572,7 +572,7 @@ namespace System.Threading.ThreadPools.Tests
                 slot.GetType().GetField("SequenceNumber", Flags)!.SetValue(slot, Full);
                 slots.SetValue(slot, 0);
 
-                object[] arguments = { false };
+                object?[] arguments = { null, false, false };
                 Assert.Same(item, queueType.GetMethod("Dequeue", Flags)!.Invoke(queue, arguments));
             }, SingleProcessorQueueTestOptions(usePerCoreQueue: false)).Dispose();
         }
@@ -593,9 +593,9 @@ namespace System.Threading.ThreadPools.Tests
             Task headTask = new Task(static () => { });
             Task target = new Task(static () => { });
             Task newer = new Task(static () => { });
-            enqueue.Invoke(queue, new object[] { headTask });
-            enqueue.Invoke(queue, new object[] { target });
-            enqueue.Invoke(queue, new object[] { newer });
+            enqueue.Invoke(queue, new object[] { headTask, false });
+            enqueue.Invoke(queue, new object[] { target, false });
+            enqueue.Invoke(queue, new object[] { newer, false });
 
             object segment = queueType.GetField("_enqSegment", Flags)!.GetValue(queue)!;
             Type segmentType = segment.GetType();
@@ -649,8 +649,8 @@ namespace System.Threading.ThreadPools.Tests
 
             object first = new object();
             object second = new object();
-            enqueue.Invoke(queue, new object[] { first });
-            enqueue.Invoke(queue, new object[] { second });
+            enqueue.Invoke(queue, new object[] { first, false });
+            enqueue.Invoke(queue, new object[] { second, false });
 
             object segment = queueType.GetField("_enqSegment", Flags)!.GetValue(queue)!;
             Array slots = (Array)segment.GetType().GetField("_slots", Flags)!.GetValue(segment)!;
@@ -708,7 +708,7 @@ namespace System.Threading.ThreadPools.Tests
             MethodInfo trySteal = queueType.GetMethod("TrySteal", Flags)!;
 
             // Keep thiefLocalQueue nonempty so steals take one item at a time.
-            enqueue.Invoke(thiefLocalQueue, new object[] { new object() });
+            enqueue.Invoke(thiefLocalQueue, new object[] { new object(), false });
 
             int fillerCount = olderDequeueSegment
                 ? 3 * PerCoreQueueInitialSegmentLength + 1
@@ -717,7 +717,7 @@ namespace System.Threading.ThreadPools.Tests
             for (int i = 0; i < fillers.Length; i++)
             {
                 fillers[i] = new object();
-                enqueue.Invoke(queue, new object[] { fillers[i] });
+                enqueue.Invoke(queue, new object[] { fillers[i], false });
             }
 
             object firstSegment = dequeueSegmentField.GetValue(queue)!;
@@ -731,20 +731,22 @@ namespace System.Threading.ThreadPools.Tests
             enqueueSegmentField.SetValue(queue, unpublishedPredecessor);
 
             Task target = new Task(static () => { });
-            enqueue.Invoke(queue, new object[] { target });
+            enqueue.Invoke(queue, new object[] { target, false });
             Assert.Same(unpublishedPredecessor, enqueueSegmentField.GetValue(queue));
 
             Assert.True((bool)tryRemove.Invoke(queue, new object[] { target })!);
             Assert.False((bool)tryRemove.Invoke(queue, new object[] { target })!);
 
-            object[] stealArgs = { thiefLocalQueue, false };
+            object?[] stealArgs = { null, 0, thiefLocalQueue, false };
             foreach (object expected in fillers)
             {
-                stealArgs[1] = false;
+                stealArgs[2] = thiefLocalQueue;
+                stealArgs[3] = false;
                 Assert.Same(expected, trySteal.Invoke(queue, stealArgs));
             }
 
-            stealArgs[1] = false;
+            stealArgs[2] = thiefLocalQueue;
+            stealArgs[3] = false;
             Assert.Null(trySteal.Invoke(queue, stealArgs));
         }
 
@@ -766,12 +768,12 @@ namespace System.Threading.ThreadPools.Tests
                 MethodInfo enqueue = queueType.GetMethod("Enqueue", Flags)!;
                 MethodInfo tryPop = queueType.GetMethod("TryPop", Flags)!;
                 MethodInfo trySteal = queueType.GetMethod("TrySteal", Flags)!;
-                enqueue.Invoke(thiefLocalQueue, new object[] { new object() });
+                enqueue.Invoke(thiefLocalQueue, new object[] { new object(), false });
 
                 object first = new object();
                 object second = new object();
-                enqueue.Invoke(queue, new object[] { first });
-                enqueue.Invoke(queue, new object[] { second });
+                enqueue.Invoke(queue, new object[] { first, false });
+                enqueue.Invoke(queue, new object[] { second, false });
 
                 object segment = queueType.GetField("_enqSegment", Flags)!.GetValue(queue)!;
                 Type segmentType = segment.GetType();
@@ -799,7 +801,7 @@ namespace System.Threading.ThreadPools.Tests
                 Thread producer = ThreadTestHelpers.CreateGuardedThread(out Action waitForProducer, () =>
                 {
                     started.Set();
-                    enqueue.Invoke(queue, new object[] { third });
+                    enqueue.Invoke(queue, new object[] { third, false });
                     completed.Set();
                 });
                 producer.IsBackground = true;
@@ -830,7 +832,7 @@ namespace System.Threading.ThreadPools.Tests
 
                 Assert.Equal(1 + PerCoreQueueInitialSegmentLength, (int)sequenceField.GetValue(slots.GetValue(1)!)!);
                 Assert.Same(third, tryPop.Invoke(queue, null));
-                Assert.Null(trySteal.Invoke(queue, new object[] { thiefLocalQueue, false }));
+                Assert.Null(trySteal.Invoke(queue, new object?[] { null, 0, thiefLocalQueue, false }));
             }
             finally
             {
@@ -882,18 +884,18 @@ namespace System.Threading.ThreadPools.Tests
             {
                 object source = CreatePerCoreWorkStealingQueue();
                 object sink = CreatePerCoreWorkStealingQueue();
-                enqueue.Invoke(sink, new object[] { -2 });
+                enqueue.Invoke(sink, new object[] { -2, false });
 
                 // Grow source past the initial 32-slot segment (and past 64-slot if count > 64) so source is a single rich segment.
                 int setupDrain = count > 64 ? 3 * PerCoreQueueInitialSegmentLength : PerCoreQueueInitialSegmentLength;
                 for (int i = 0; i < setupDrain + count; i++)
                 {
-                    enqueue.Invoke(source, new object[] { i });
+                    enqueue.Invoke(source, new object[] { i, false });
                 }
 
                 for (int i = 0; i < setupDrain; i++)
                 {
-                    Assert.Equal(i, (int)trySteal.Invoke(source, new object[] { sink, false })!);
+                    Assert.Equal(i, (int)trySteal.Invoke(source, new object?[] { null, 0, sink, false })!);
                 }
 
                 object destination = sameQueue ? source : CreatePerCoreWorkStealingQueue();
@@ -902,7 +904,7 @@ namespace System.Threading.ThreadPools.Tests
 
                 if (destinationBusy && !sameQueue)
                 {
-                    enqueue.Invoke(destination, new object[] { -1 });
+                    enqueue.Invoke(destination, new object[] { -1, false });
                 }
                 else if (destinationFirstSlotReserved)
                 {
@@ -912,7 +914,7 @@ namespace System.Threading.ThreadPools.Tests
                 {
                     for (int i = 0; i < 5; i++)
                     {
-                        enqueue.Invoke(destination, new object[] { -1 });
+                        enqueue.Invoke(destination, new object[] { -1, false });
                     }
                     SetSequence(dstSlots, 4, 4 + PerCoreQueueInitialSegmentLength);
                 }
@@ -931,7 +933,7 @@ namespace System.Threading.ThreadPools.Tests
                     srcSlots.SetValue(slot, idx);
                 }
 
-                object? stolen = trySteal.Invoke(source, new object[] { destination, false });
+                object? stolen = trySteal.Invoke(source, new object?[] { null, 0, destination, false });
                 Assert.NotNull(stolen);
 
                 if (reserveSourceOffset >= 0)
@@ -1009,6 +1011,283 @@ namespace System.Threading.ThreadPools.Tests
             }
         }
 
+        [ConditionalTheory(typeof(ThreadPoolTests), nameof(IsThreadingAndRemoteExecutorSupportedAndNotNativeAot))]
+        [InlineData(16, 8)]
+        [InlineData(64, 8)]
+        [InlineData(128, 8)]
+        [InlineData(128, 1)]
+        public static void PerCoreWorkQueue_ActiveMasksAndMayHaveItems_TransitionsCorrectly(int processorCount, int fifoQueuesPerCores)
+        {
+            RemoteInvokeOptions options = new RemoteInvokeOptions();
+            options.StartInfo.Environment["DOTNET_PROCESSOR_COUNT"] = processorCount.ToString();
+            options.StartInfo.Environment["DOTNET_ThreadPool_FifoQueuesPerCores"] = fifoQueuesPerCores.ToString();
+
+            RemoteExecutor.Invoke(static (procStr, fifoPerCoresStr) =>
+            {
+                const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                int expectedWsqCount = int.Parse(procStr);
+                int expectedFifoCount = expectedWsqCount / int.Parse(fifoPerCoresStr);
+
+                Type queueType = typeof(ThreadPool).Assembly.GetType("System.Threading.PerCoreThreadPoolWorkQueue", throwOnError: true)!;
+                object queue = Activator.CreateInstance(queueType)!;
+                Array ffQueues = (Array)queueType.GetField("_FifoQueues", Flags)!.GetValue(queue)!;
+                Array wsQueues = (Array)queueType.GetField("_WorkStealingQueues", Flags)!.GetValue(queue)!;
+                Assert.Equal(expectedWsqCount, wsQueues.Length);
+                Assert.Equal(expectedFifoCount, ffQueues.Length);
+
+                object ff0 = ffQueues.GetValue(0)!;
+                Type ffType = ff0.GetType();
+                MethodInfo mayHaveItems = ffType.GetMethod("MayHaveItems", Flags)!;
+                MethodInfo ffEnqueue = ffType.GetMethod("Enqueue", Flags)!;
+                MethodInfo ffTryDequeue = ffType.GetMethod("TryDequeue", Flags)!;
+                MethodInfo queueEnqueue = queueType.GetMethod("Enqueue", Flags)!;
+                MethodInfo dequeue = queueType.GetMethod("Dequeue", Flags)!;
+
+                Assert.False((bool)mayHaveItems.Invoke(ff0, null)!);
+
+                const int ItemCountAcrossSegments = 40;
+                for (int i = 0; i < ItemCountAcrossSegments; i++)
+                {
+                    ffEnqueue.Invoke(ff0, new object[] { i, false });
+                    Assert.True((bool)mayHaveItems.Invoke(ff0, null)!);
+                }
+
+                for (int i = 0; i < ItemCountAcrossSegments; i++)
+                {
+                    Assert.True((bool)mayHaveItems.Invoke(ff0, null)!);
+                    object?[] args = { false };
+                    Assert.Equal(i, ffTryDequeue.Invoke(ff0, args));
+                }
+
+                Assert.False((bool)mayHaveItems.Invoke(ff0, null)!);
+
+                FieldInfo activeMasksField = queueType.GetField("_activeMasks", Flags)!;
+                FieldInfo fifoMaskField = activeMasksField.FieldType.GetField("Fifo", Flags)!;
+                FieldInfo wsMaskField = activeMasksField.FieldType.GetField("Ws", Flags)!;
+                MethodInfo hasActiveWs = queueType.GetMethod("HasActiveWsQueues", Flags)!;
+                MethodInfo getOrAddWsq = queueType.GetMethod("GetOrAddWorkStealingQueue", Flags)!;
+                MethodInfo ensureWsq = queueType.GetMethod("EnsureWorkStealingQueue", Flags)!;
+
+                ulong ReadFifoMask() => (ulong)fifoMaskField.GetValue(activeMasksField.GetValue(queue)!)!;
+                ulong ReadWsMask() => (ulong)wsMaskField.GetValue(activeMasksField.GetValue(queue)!)!;
+
+                if (ffQueues.Length > 4)
+                {
+                    Assert.Equal(0UL, ReadFifoMask());
+                    Task globalItem = new Task(static () => { });
+                    queueEnqueue.Invoke(queue, new object[] { globalItem, true });
+                    Assert.NotEqual(0UL, ReadFifoMask());
+                    Assert.Same(globalItem, dequeue.Invoke(queue, new object?[] { null, false, false }));
+
+                    for (int i = 0; i < 256 && ReadFifoMask() != 0; i++)
+                    {
+                        Assert.Null(dequeue.Invoke(queue, new object?[] { null, false, false }));
+                    }
+
+                    Assert.Equal(0UL, ReadFifoMask());
+                }
+
+                Assert.Equal(0UL, ReadWsMask());
+                Assert.False((bool)hasActiveWs.Invoke(queue, new object[] { wsQueues })!);
+
+                object wsQueue = getOrAddWsq.Invoke(queue, null)!;
+                MethodInfo wsEnqueue = wsQueue.GetType().GetMethod("Enqueue", Flags)!;
+                Assert.NotEqual(0UL, ReadWsMask());
+                Assert.True((bool)hasActiveWs.Invoke(queue, new object[] { wsQueues })!);
+
+                object firstWsItem = new object();
+                wsEnqueue.Invoke(wsQueue, new object[] { firstWsItem, false });
+                Assert.Same(firstWsItem, dequeue.Invoke(queue, new object?[] { null, false, false }));
+
+                for (int i = 0; i < 256 && ReadWsMask() != 0; i++)
+                {
+                    Assert.Null(dequeue.Invoke(queue, new object?[] { null, false, false }));
+                }
+
+                Assert.Equal(0UL, ReadWsMask());
+                Assert.False((bool)hasActiveWs.Invoke(queue, new object[] { wsQueues })!);
+
+                FieldInfo workerLocalsField = queueType.GetField("t_workerLocals", Flags)!;
+                Type workerLocalsType = queueType.GetNestedType("WorkerThreadLocals", Flags)!;
+                object? savedLocals = workerLocalsField.GetValue(null);
+                object locals = Activator.CreateInstance(workerLocalsType)!;
+                workerLocalsField.SetValue(null, locals);
+                try
+                {
+                    if (wsQueues.Length > 64)
+                    {
+                        // Queues 0 and 64 share bit 0; scavenging must not clear bit 0 while queue 64 holds an item.
+                        ensureWsq.Invoke(queue, new object[] { 0 });
+                        object wsQueue64 = ensureWsq.Invoke(queue, new object[] { 64 })!;
+                        object sharedBucketItem = new object();
+                        wsEnqueue.Invoke(wsQueue64, new object[] { sharedBucketItem, false });
+                        Assert.Equal(1UL, ReadWsMask());
+
+                        for (int i = 0; i < 64; i++)
+                        {
+                            Task fifoItem = new Task(static () => { });
+                            queueEnqueue.Invoke(queue, new object[] { fifoItem, true });
+                            Assert.Same(fifoItem, dequeue.Invoke(queue, new object?[] { locals, false, false }));
+                        }
+
+                        Assert.Equal(1UL, ReadWsMask());
+                        Assert.Same(sharedBucketItem, dequeue.Invoke(queue, new object?[] { locals, false, false }));
+
+                        for (int i = 0; i < 64; i++)
+                        {
+                            Task fifoItem = new Task(static () => { });
+                            queueEnqueue.Invoke(queue, new object[] { fifoItem, true });
+                            Assert.Same(fifoItem, dequeue.Invoke(queue, new object?[] { locals, false, false }));
+                        }
+
+                        Assert.Equal(0UL, ReadWsMask());
+                    }
+                    else
+                    {
+                        getOrAddWsq.Invoke(queue, null);
+                        Assert.NotEqual(0UL, ReadWsMask());
+
+                        for (int i = 0; i < 64; i++)
+                        {
+                            Task fifoItem = new Task(static () => { });
+                            queueEnqueue.Invoke(queue, new object[] { fifoItem, true });
+                            Assert.Same(fifoItem, dequeue.Invoke(queue, new object?[] { locals, false, false }));
+                        }
+
+                        Assert.Equal(0UL, ReadWsMask());
+                    }
+                }
+                finally
+                {
+                    workerLocalsField.SetValue(null, savedLocals);
+                }
+
+                wsQueue = getOrAddWsq.Invoke(queue, null)!;
+                object secondWsItem = new object();
+                wsEnqueue.Invoke(wsQueue, new object[] { secondWsItem, false });
+                Assert.NotEqual(0UL, ReadWsMask());
+                Assert.Same(secondWsItem, dequeue.Invoke(queue, new object?[] { null, false, false }));
+            }, processorCount.ToString(), fifoQueuesPerCores.ToString(), options).Dispose();
+        }
+
+        [ConditionalTheory(typeof(ThreadPoolTests), nameof(IsThreadingAndRemoteExecutorSupportedAndNotNativeAot))]
+        [InlineData(false)]
+        [InlineData(true)]
+        public static void PerCoreWorkQueue_LoneItemDetection_TracksSingleAndMultiEnqueues(bool useFifo)
+        {
+            RemoteExecutor.Invoke(static useFifoString =>
+            {
+                const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                Type queueType = typeof(ThreadPool).Assembly.GetType("System.Threading.PerCoreThreadPoolWorkQueue", throwOnError: true)!;
+                Type loneStateType = queueType.GetNestedType("LoneItemState", Flags)!;
+                object unchanged = Enum.Parse(loneStateType, "Unchanged");
+                object takenByOwner = Enum.Parse(loneStateType, "TakenByOwner");
+                object ownerReplaced = Enum.Parse(loneStateType, "OwnerReplaced");
+                object changed = Enum.Parse(loneStateType, "Changed");
+                object queue = Activator.CreateInstance(queueType)!;
+
+                if (!bool.Parse(useFifoString))
+                {
+                    object wsQueue = queueType.GetMethod("GetOrAddWorkStealingQueue", Flags)!.Invoke(queue, null)!;
+                    Type wsType = wsQueue.GetType();
+                    MethodInfo enqueueFromWorker = wsType.GetMethod("Enqueue", Flags)!;
+                    MethodInfo tryPop = wsType.GetMethod("TryPop", Flags)!;
+                    MethodInfo peekLone = wsType.GetMethod("PeekLoneItem", Flags)!;
+                    MethodInfo checkLone = wsType.GetMethod("CheckLoneItem", Flags)!;
+
+                    object nonSingle = new object();
+                    enqueueFromWorker.Invoke(wsQueue, new object[] { nonSingle, false });
+                    object?[] peekArgs = { null, 0, 0u };
+                    Assert.Null(peekLone.Invoke(wsQueue, peekArgs));
+                    Assert.Same(nonSingle, tryPop.Invoke(wsQueue, null));
+
+                    object item1 = new object();
+                    enqueueFromWorker.Invoke(wsQueue, new object[] { item1, true });
+                    peekArgs = new object?[] { null, 0, 0u };
+                    Assert.Same(item1, peekLone.Invoke(wsQueue, peekArgs));
+                    object seg1 = peekArgs[0]!;
+                    int pos1 = (int)peekArgs[1]!;
+                    uint epoch1 = (uint)peekArgs[2]!;
+                    Assert.Equal(unchanged, checkLone.Invoke(wsQueue, new object[] { seg1, pos1, epoch1, item1 }));
+
+                    Assert.Same(item1, tryPop.Invoke(wsQueue, null));
+                    Assert.Equal(takenByOwner, checkLone.Invoke(wsQueue, new object[] { seg1, pos1, epoch1, item1 }));
+
+                    object item2 = new object();
+                    enqueueFromWorker.Invoke(wsQueue, new object[] { item2, true });
+                    Assert.Equal(takenByOwner, checkLone.Invoke(wsQueue, new object[] { seg1, pos1, epoch1, item1 }));
+
+                    object item3 = new object();
+                    enqueueFromWorker.Invoke(wsQueue, new object[] { item3, false });
+                    Assert.Equal(ownerReplaced, checkLone.Invoke(wsQueue, new object[] { seg1, pos1, epoch1, item1 }));
+                    Assert.Same(item3, tryPop.Invoke(wsQueue, null));
+                    Assert.Same(item2, tryPop.Invoke(wsQueue, null));
+
+                    object item4 = new object();
+                    enqueueFromWorker.Invoke(wsQueue, new object[] { item4, true });
+                    peekArgs = new object?[] { null, 0, 0u };
+                    Assert.Same(item4, peekLone.Invoke(wsQueue, peekArgs));
+                    object item5 = new object();
+                    enqueueFromWorker.Invoke(wsQueue, new object[] { item5, false });
+                    Assert.Equal(changed, checkLone.Invoke(wsQueue, new object[] { peekArgs[0]!, peekArgs[1]!, peekArgs[2]!, item4 }));
+                    Assert.Same(item5, tryPop.Invoke(wsQueue, null));
+                    Assert.Same(item4, tryPop.Invoke(wsQueue, null));
+                }
+                else
+                {
+                    Array ffQueues = (Array)queueType.GetField("_FifoQueues", Flags)!.GetValue(queue)!;
+                    object ffQueue = ffQueues.GetValue(0)!;
+                    Type ffType = ffQueue.GetType();
+                    MethodInfo enqueueFromWorker = ffType.GetMethod("Enqueue", Flags)!;
+                    MethodInfo tryDequeue = ffType.GetMethod("TryDequeue", Flags)!;
+                    MethodInfo peekLone = ffType.GetMethod("PeekLoneWorkerItem", Flags)!;
+                    MethodInfo checkLone = ffType.GetMethod("CheckLoneItem", Flags)!;
+
+                    object nonSingle = new object();
+                    enqueueFromWorker.Invoke(ffQueue, new object[] { nonSingle, false });
+                    object?[] peekArgs = { null, 0 };
+                    Assert.Null(peekLone.Invoke(ffQueue, peekArgs));
+                    Assert.Same(nonSingle, tryDequeue.Invoke(ffQueue, new object[] { false }));
+
+                    object item1 = new object();
+                    enqueueFromWorker.Invoke(ffQueue, new object[] { item1, true });
+                    peekArgs = new object?[] { null, 0 };
+                    object? peeked = peekLone.Invoke(ffQueue, peekArgs);
+                    if (IntPtr.Size < 8)
+                    {
+                        Assert.Null(peeked);
+                        Assert.Same(item1, tryDequeue.Invoke(ffQueue, new object[] { false }));
+                        return;
+                    }
+
+                    Assert.Same(item1, peeked);
+                    object seg1 = peekArgs[0]!;
+                    int pos1 = (int)peekArgs[1]!;
+                    Assert.Equal(unchanged, checkLone.Invoke(ffQueue, new object[] { seg1, pos1, item1 }));
+
+                    object item2 = new object();
+                    enqueueFromWorker.Invoke(ffQueue, new object[] { item2, false });
+                    Assert.Equal(changed, checkLone.Invoke(ffQueue, new object[] { seg1, pos1, item1 }));
+                    Assert.Same(item1, tryDequeue.Invoke(ffQueue, new object[] { false }));
+                    Assert.Same(item2, tryDequeue.Invoke(ffQueue, new object[] { false }));
+
+                    object item3 = new object();
+                    enqueueFromWorker.Invoke(ffQueue, new object[] { item3, true });
+                    peekArgs = new object?[] { null, 0 };
+                    Assert.Same(item3, peekLone.Invoke(ffQueue, peekArgs));
+                    object seg3 = peekArgs[0]!;
+                    int pos3 = (int)peekArgs[1]!;
+                    Assert.Same(item3, tryDequeue.Invoke(ffQueue, new object[] { false }));
+                    Assert.Equal(takenByOwner, checkLone.Invoke(ffQueue, new object[] { seg3, pos3, item3 }));
+
+                    object item4 = new object();
+                    enqueueFromWorker.Invoke(ffQueue, new object[] { item4, true });
+                    Assert.Equal(takenByOwner, checkLone.Invoke(ffQueue, new object[] { seg3, pos3, item3 }));
+                    Assert.Same(item4, tryDequeue.Invoke(ffQueue, new object[] { false }));
+                }
+            }, useFifo.ToString()).Dispose();
+        }
+
         [ConditionalTheory(typeof(ThreadPoolTests), nameof(IsPerCoreWorkQueueWaitTimeTrackingSupported))]
         [MemberData(nameof(TwoBools))]
         public static void PerCoreWorkQueue_WaitTimeTracking_FlushesBeforeBlocking(bool contended, bool flushBeforeWaiting)
@@ -1077,7 +1356,7 @@ namespace System.Threading.ThreadPools.Tests
 
                 Thread worker = ThreadTestHelpers.CreateGuardedThread(out Action waitForWorker, () =>
                 {
-                    Assert.Null(queueType.GetMethod("Dequeue", Flags)!.Invoke(queue, new object[] { false }));
+                    Assert.Null(queueType.GetMethod("Dequeue", Flags)!.Invoke(queue, new object?[] { null, false, false }));
                     uint timestamp = (uint)trackingType.GetMethod("GetTimestamp", Flags)!.Invoke(null, null)!;
                     for (int i = 0; i < 2; i++)
                     {
@@ -1214,18 +1493,18 @@ namespace System.Threading.ThreadPools.Tests
 
             MethodInfo enqueue = queueType.GetMethod("Enqueue", Flags)!;
             MethodInfo steal = queueType.GetMethod("TrySteal", Flags)!;
-            object[] stealArguments = { localQueue, missedSteal };
+            object?[] stealArguments = { null, 0, localQueue, missedSteal };
             Assert.Null(steal.Invoke(queue, stealArguments));
-            Assert.Equal(missedSteal, (bool)stealArguments[1]);
+            Assert.Equal(missedSteal, (bool)stealArguments[3]!);
 
             // Keep the destination nonempty so that steals do not batch-move items there.
-            enqueue.Invoke(localQueue, new object[] { new object() });
+            enqueue.Invoke(localQueue, new object[] { new object(), false });
 
             object[] items = new object[itemCount];
             for (int i = 0; i < items.Length; i++)
             {
                 items[i] = new object();
-                enqueue.Invoke(queue, new object[] { items[i] });
+                enqueue.Invoke(queue, new object[] { items[i], false });
             }
 
             bool frozen = (bool)initialSegment.GetType().GetField("_frozenForEnqueues", Flags)!.GetValue(initialSegment)!;
@@ -1234,13 +1513,15 @@ namespace System.Threading.ThreadPools.Tests
 
             foreach (object item in items)
             {
-                stealArguments[1] = missedSteal;
+                stealArguments[2] = localQueue;
+                stealArguments[3] = missedSteal;
                 Assert.Same(item, steal.Invoke(queue, stealArguments));
             }
 
-            stealArguments[1] = missedSteal;
+            stealArguments[2] = localQueue;
+            stealArguments[3] = missedSteal;
             Assert.Null(steal.Invoke(queue, stealArguments));
-            Assert.Equal(missedSteal, (bool)stealArguments[1]);
+            Assert.Equal(missedSteal, (bool)stealArguments[3]!);
             Assert.Same(enqueueSegmentField.GetValue(queue), dequeueSegmentField.GetValue(queue));
             Assert.Equal(1, (int)queueType.GetProperty("Count", Flags)!.GetValue(localQueue)!);
         }
