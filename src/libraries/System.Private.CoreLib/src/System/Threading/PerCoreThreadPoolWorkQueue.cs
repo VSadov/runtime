@@ -1644,7 +1644,6 @@ namespace System.Threading
             public readonly ThreadInt64PersistentCounter.ThreadLocalNode completionCountNode;
             public uint localQueueIdx;
             public uint rndState;
-            public int turnCpuId = -1;
             public uint enqueuesInTurn;
             public uint inLoopCount;
             public bool isDispatching;
@@ -1856,24 +1855,12 @@ namespace System.Threading
                 return queues[0];
             }
 
-            return queues[(GetCurrentProcessorId() & (_WorkStealingQueues.Length - 1)) >> _fifoShift];
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int GetCurrentProcessorId()
-        {
-            int id = Threading.Thread.GetCurrentProcessorNumber();
-            // on windows GetCurrentProcessorNumber always works
-#if !TARGET_WINDOWS
-            if (id < 0)
-                id = Environment.CurrentManagedThreadId;
-#endif
-            return id;
+            return queues[(ProcessorIdCache.GetCurrentProcessorId() & (_WorkStealingQueues.Length - 1)) >> _fifoShift];
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static int GetPreferredIndexForQueues(System.Array queues) =>
-            GetCurrentProcessorId() & (queues.Length - 1);
+            ProcessorIdCache.GetCurrentProcessorId() & (queues.Length - 1);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void MarkFifoActive(FifoWorkQueue ffQueue)
@@ -1926,12 +1913,7 @@ namespace System.Threading
                     }
                     else
                     {
-                        int cpuId = locals.turnCpuId;
-                        if (cpuId < 0)
-                        {
-                            cpuId = ProcessorIdCache.GetCurrentProcessorId();
-                        }
-
+                        int cpuId = ProcessorIdCache.GetCurrentProcessorId();
                         FifoWorkQueue ffQueue = ffQueues[(cpuId & (_WorkStealingQueues.Length - 1)) >> _fifoShift];
                         ffQueue.Enqueue(callback, isSingle);
                         if (ffQueues.Length > SmallFifoThreshold)
@@ -1943,17 +1925,7 @@ namespace System.Threading
                 else
                 {
                     WorkStealingQueue[] wsQueues = _WorkStealingQueues;
-#if TARGET_WINDOWS
-                    int cpuId = GetCurrentProcessorId();
-                    locals.turnCpuId = cpuId;
-#else
-                    int cpuId = locals.turnCpuId;
-                    if (cpuId < 0)
-                    {
-                        locals.turnCpuId = cpuId = GetCurrentProcessorId();
-                    }
-#endif
-                    int idx = cpuId & (wsQueues.Length - 1);
+                    int idx = ProcessorIdCache.GetCurrentProcessorId() & (wsQueues.Length - 1);
                     WorkStealingQueue localQueue = wsQueues[idx] ?? EnsureWorkStealingQueue(idx);
                     locals.localQueueIdx = localQueue._queueIndex + 1;
                     localQueue.Enqueue(callback, isSingle);
@@ -2136,29 +2108,7 @@ namespace System.Threading
                 return DequeueAllCore(locals, localWsQueue: null, localWsqIdx: 0, inLoop, ref missedSteal);
             }
 
-            int cpuId;
-#if TARGET_WINDOWS
-            cpuId = GetCurrentProcessorId();
-            if (locals is not null)
-            {
-                locals.turnCpuId = cpuId;
-            }
-#else
-            if (inLoop && locals is not null && locals.turnCpuId >= 0)
-            {
-                cpuId = locals.turnCpuId;
-            }
-            else
-            {
-                cpuId = GetCurrentProcessorId();
-                if (locals is not null)
-                {
-                    locals.turnCpuId = cpuId;
-                }
-            }
-#endif
-
-            int localWsqIdx = cpuId & (wsQueues.Length - 1);
+            int localWsqIdx = ProcessorIdCache.GetCurrentProcessorId() & (wsQueues.Length - 1);
             WorkStealingQueue? localWsQueue = wsQueues[localWsqIdx];
             RecordLocalQueue(locals, localWsQueue);
             if (localWsQueue is not null)
@@ -2166,38 +2116,9 @@ namespace System.Threading
                 object? workItem = localWsQueue.TryPop();
                 if (workItem is not null)
                 {
-#if !TARGET_WINDOWS
-                    if (inLoop && locals is not null && (++locals.inLoopCount & 31) == 0)
-                    {
-                        locals.turnCpuId = GetCurrentProcessorId();
-                    }
-#endif
                     return workItem;
                 }
             }
-
-#if !TARGET_WINDOWS
-            if (inLoop && locals is not null)
-            {
-                cpuId = GetCurrentProcessorId();
-                locals.turnCpuId = cpuId;
-                int refreshedIdx = cpuId & (wsQueues.Length - 1);
-                if (refreshedIdx != localWsqIdx)
-                {
-                    localWsqIdx = refreshedIdx;
-                    localWsQueue = wsQueues[localWsqIdx];
-                    RecordLocalQueue(locals, localWsQueue);
-                    if (localWsQueue is not null)
-                    {
-                        object? workItem = localWsQueue.TryPop();
-                        if (workItem is not null)
-                        {
-                            return workItem;
-                        }
-                    }
-                }
-            }
-#endif
 
             return DequeueAllCore(locals, localWsQueue, localWsqIdx, inLoop, ref missedSteal);
         }
@@ -2293,15 +2214,7 @@ namespace System.Threading
         {
             if (s_fifoScanFromCurrentQueue)
             {
-                int cpuId = locals is not null ? locals.turnCpuId : -1;
-                if (cpuId < 0)
-                {
-                    cpuId = GetCurrentProcessorId();
-                    if (locals is not null)
-                    {
-                        locals.turnCpuId = cpuId;
-                    }
-                }
+                int cpuId = ProcessorIdCache.GetCurrentProcessorId();
 
                 int localFifoIdx = (cpuId & (_WorkStealingQueues.Length - 1)) >> _fifoShift;
                 uint ownBit = 1u << localFifoIdx;
@@ -2454,15 +2367,7 @@ namespace System.Threading
                         bool fifoTryClear = (rnd & (inLoop ? InLoopFifoClearSampleMask : EntryFifoClearSampleMask)) == 0;
                         if (s_fifoScanFromCurrentQueue)
                         {
-                            int cpuId = locals is not null ? locals.turnCpuId : -1;
-                            if (cpuId < 0)
-                            {
-                                cpuId = GetCurrentProcessorId();
-                                if (locals is not null)
-                                {
-                                    locals.turnCpuId = cpuId;
-                                }
-                            }
+                            int cpuId = ProcessorIdCache.GetCurrentProcessorId();
 
                             int localFifoIdx = (cpuId & (_WorkStealingQueues.Length - 1)) >> _fifoShift;
                             ulong ownBit = 1UL << localFifoIdx;
@@ -2527,15 +2432,7 @@ namespace System.Threading
             {
                 if (localWsQueue is null)
                 {
-                    int cpuId = locals is not null ? locals.turnCpuId : -1;
-                    if (cpuId < 0)
-                    {
-                        cpuId = GetCurrentProcessorId();
-                        if (locals is not null)
-                        {
-                            locals.turnCpuId = cpuId;
-                        }
-                    }
+                    int cpuId = ProcessorIdCache.GetCurrentProcessorId();
 
                     localWsqIdx = cpuId & (wsQueues.Length - 1);
                     localWsQueue = wsQueues[localWsqIdx];
@@ -2861,8 +2758,7 @@ namespace System.Threading
             WorkStealingQueue? localWsQueue = null;
             if (hasActiveWs || s_fifoScanFromCurrentQueue)
             {
-                cpuId = GetCurrentProcessorId();
-                locals.turnCpuId = cpuId;
+                cpuId = ProcessorIdCache.GetCurrentProcessorId();
                 localWsqIdx = cpuId & (wsQueues.Length - 1);
                 if (hasActiveWs)
                 {
@@ -3002,8 +2898,7 @@ namespace System.Threading
             {
                 if (cpuId < 0)
                 {
-                    cpuId = GetCurrentProcessorId();
-                    locals.turnCpuId = cpuId;
+                    cpuId = ProcessorIdCache.GetCurrentProcessorId();
                     localWsqIdx = cpuId & (wsQueues.Length - 1);
                     localWsQueue = wsQueues[localWsqIdx];
                 }
@@ -3064,8 +2959,7 @@ namespace System.Threading
             {
                 if (workItem is null && cpuId < 0)
                 {
-                    cpuId = GetCurrentProcessorId();
-                    locals.turnCpuId = cpuId;
+                    cpuId = ProcessorIdCache.GetCurrentProcessorId();
                     localWsqIdx = cpuId & (wsQueues.Length - 1);
                     localWsQueue = wsQueues[localWsqIdx];
                 }
@@ -3308,7 +3202,6 @@ namespace System.Threading
             PerCoreThreadPoolWorkQueue workQueue = this;
             bool missedSteal = false;
             WorkerThreadLocals locals = t_workerLocals ?? CreateWorkerThreadLocals();
-            locals.turnCpuId = -1;
             bool deferFifo = false;
             bool deferWsq = false;
             if (!Environment.IsSingleProcessor)
