@@ -2058,6 +2058,31 @@ namespace System.Threading
             return nonEmptyMask;
         }
 
+        // Conservative: false only if every queue looked empty after the caller cleared the request flag.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool MayHaveQueuedItems()
+        {
+            if (HasActiveWsQueues())
+            {
+                return true;
+            }
+
+            FifoWorkQueue[] ffQueues = _FifoQueues;
+            return ffQueues.Length <= SmallFifoThreshold
+                ? GetSmallFifoNonEmptyMask(ffQueues) != 0
+                : Volatile.Read(ref _activeMasks.Fifo) != 0;
+        }
+
+        // Restores an active bit that was cleared while its queues were not empty.
+        // While the bit was clear, another worker could see no queued items and skip requesting a worker,
+        // so the restorer requests one on its behalf.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void RestoreActiveBit(ref ulong mask, ulong bit)
+        {
+            Interlocked.Or(ref mask, bit);
+            ThreadPool.EnsureWorkerRequested();
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal object? Dequeue(WorkerThreadLocals? locals, bool inLoop, ref bool missedSteal)
         {
@@ -2297,7 +2322,7 @@ namespace System.Threading
                         Volatile.Read(ref seg[pos].SequenceNumber) != pos ||
                         Volatile.Read(ref seg._nextSegment) is not null)
                     {
-                        Interlocked.Or(ref _activeMasks.Ws, bit);
+                        RestoreActiveBit(ref _activeMasks.Ws, bit);
                         return;
                     }
                 }
@@ -2569,7 +2594,7 @@ namespace System.Threading
                 return null;
             }
 
-            Interlocked.Or(ref _activeMasks.Fifo, bit);
+            RestoreActiveBit(ref _activeMasks.Fifo, bit);
             return ffQueue.TryDequeue(ref missedSteal);
         }
 
@@ -2627,7 +2652,7 @@ namespace System.Threading
                         if (Volatile.Read(ref seg._queueEnds.Dequeue) != Volatile.Read(ref seg._queueEnds.Enqueue) ||
                             Volatile.Read(ref seg._nextSegment) is not null)
                         {
-                            Interlocked.Or(ref _activeMasks.Fifo, bit);
+                            RestoreActiveBit(ref _activeMasks.Fifo, bit);
                             object? retryItem = ffQueue.TryDequeue(ref missedSteal);
                             if (retryItem is not null)
                             {
@@ -2679,7 +2704,7 @@ namespace System.Threading
                 return null;
             }
 
-            Interlocked.Or(ref _activeMasks.Ws, bit);
+            RestoreActiveBit(ref _activeMasks.Ws, bit);
             return wsQueue.TrySteal(this, localWsqIdx, ref localWsQueue, ref missedSteal);
         }
 
@@ -2733,7 +2758,7 @@ namespace System.Threading
                                 Volatile.Read(ref seg[pos].SequenceNumber) != pos ||
                                 Volatile.Read(ref seg._nextSegment) is not null)
                             {
-                                Interlocked.Or(ref _activeMasks.Ws, bit);
+                                RestoreActiveBit(ref _activeMasks.Ws, bit);
                                 object? retryItem = wsQueue.TrySteal(this, localWsqIdx, ref localWsQueue, ref missedSteal);
                                 if (retryItem is not null)
                                 {
@@ -3238,7 +3263,13 @@ namespace System.Threading
             // In a worst case the current workitem will indirectly depend on progress of other
             // items and that would lead to a deadlock if no one else checks the queue.
             // We must ensure at least one more worker is coming if the queue is not empty.
-            ThreadPool.EnsureWorkerRequested();
+            // If the queues look empty, no request is needed: the request flag was cleared before this dispatch,
+            // so any later enqueue requests a worker itself, and a worker that restores a wrongly cleared
+            // active bit requests one too.
+            if (missedSteal || workQueue.MayHaveQueuedItems())
+            {
+                ThreadPool.EnsureWorkerRequested();
+            }
 
             // Has the desire for logging changed since the last time we entered?
             workQueue.RefreshLoggingEnabled();
