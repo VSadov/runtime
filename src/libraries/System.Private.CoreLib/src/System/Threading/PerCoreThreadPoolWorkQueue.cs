@@ -3233,10 +3233,10 @@ namespace System.Threading
             {
                 FifoWorkQueue[] ffQueues = workQueue._FifoQueues;
                 deferFifo = Volatile.Read(ref workQueue._hasAnyWorkerFifo) &&
-                    locals.ShouldDeferFifo() &&
                     (ffQueues.Length <= SmallFifoThreshold
                         ? GetSmallFifoNonEmptyMask(ffQueues) != 0
-                        : Volatile.Read(ref workQueue._activeMasks.Fifo) != 0);
+                        : Volatile.Read(ref workQueue._activeMasks.Fifo) != 0) &&
+                    locals.ShouldDeferFifo();
                 deferWsq = Volatile.Read(ref workQueue._activeMasks.Ws) != 0 && locals.ShouldDeferWsq();
             }
 

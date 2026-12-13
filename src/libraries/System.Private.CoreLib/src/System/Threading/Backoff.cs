@@ -37,5 +37,20 @@ namespace System.Threading
 
             return 0;
         }
+
+        // When the number of contending threads is known, such as the number of concurrent spinners,
+        // the backoff window can be sized to it directly instead of growing with failed attempts.
+        // We spin a random number of times in [1, limit].
+        internal static unsafe int Random(uint attempt, int limit)
+        {
+            Debug.Assert(limit > 0);
+
+            // As in Exponential, the stack location makes threads differ. Adding the attempt steps the hash
+            // by the golden ratio, so successive attempts of a thread spread evenly over the range.
+            uint rand = ((uint)&attempt + attempt) * 2654435769u;
+            int spins = (int)(((ulong)rand * (uint)limit) >> 32) + 1;
+            Thread.SpinWait(spins);
+            return spins;
+        }
     }
 }
