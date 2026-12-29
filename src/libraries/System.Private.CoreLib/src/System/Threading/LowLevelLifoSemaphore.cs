@@ -327,7 +327,6 @@ namespace System.Threading
                         // We've consumed a wake, but there was no signal.
                         // The semaphore is unfair and spurious/stolen wakes can happen.
                         // We will have to wait again.
-                        claimCapStep = 0;
                         break;
                     }
 

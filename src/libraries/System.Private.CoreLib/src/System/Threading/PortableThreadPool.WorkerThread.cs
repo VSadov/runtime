@@ -178,7 +178,7 @@ namespace System.Threading
             // returns true if the worker should Wait without spinning.
             private static bool WorkerDoWork(PortableThreadPool threadPoolInstance, int claimCapStep)
             {
-                bool spurious = false;
+                bool spurious;
                 bool didWork = false;
                 short numProcessingWork;
 
