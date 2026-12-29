@@ -5,9 +5,11 @@ namespace System.Threading;
 
 internal sealed partial class LowLevelLifoSemaphore
 {
-    private static bool WaitSlow(int timeoutMs, out int claimCapStep)
+#pragma warning disable IDE0060 // Remove unused parameter otherWorkers, it only matters to a thread that spins.
+    private static bool WaitSlow(int timeoutMs, int otherWorkers, out ClaimFeedback feedback)
+#pragma warning restore IDE0060
     {
-        claimCapStep = 0;
+        feedback = default;
         TimeoutHelper.WaitForTimeout(timeoutMs, default);
         return false;
     }

@@ -155,15 +155,16 @@ namespace System.Threading
                 while (true)
                 {
                     bool noSpin = false;
+                    short otherWorkers = 0;
                     while (true)
                     {
-                        int claimCapStep = 0;
-                        if (!(noSpin ? semaphore.WaitNoSpin(timeoutMs) : semaphore.Wait(timeoutMs, out claimCapStep)))
+                        LowLevelLifoSemaphore.ClaimFeedback feedback = default;
+                        if (!(noSpin ? semaphore.WaitNoSpin(timeoutMs) : semaphore.Wait(timeoutMs, otherWorkers, out feedback)))
                         {
                             break;
                         }
 
-                        noSpin = WorkerDoWork(threadPoolInstance, claimCapStep);
+                        noSpin = WorkerDoWork(threadPoolInstance, feedback, out otherWorkers);
                     }
 
                     // We've timed out waiting on the semaphore. Time to exit.
@@ -176,11 +177,12 @@ namespace System.Threading
             }
 
             // returns true if the worker should Wait without spinning.
-            private static bool WorkerDoWork(PortableThreadPool threadPoolInstance, int claimCapStep)
+            // numProcessingWork receives the number of workers still processing work after this one stopped, or 0 if it is not known.
+            private static bool WorkerDoWork(
+                PortableThreadPool threadPoolInstance, LowLevelLifoSemaphore.ClaimFeedback feedback, out short numProcessingWork)
             {
                 bool spurious;
                 bool didWork = false;
-                short numProcessingWork;
 
                 do
                 {
@@ -199,10 +201,10 @@ namespace System.Threading
                         bool ensureNextWorker = requestState > RequestSingle ||
                             threadPoolInstance._separated.counts.VolatileRead().NumProcessingWork > 1;
                         ThreadPoolWorkQueue.DispatchResult result = ThreadPoolWorkQueue.Dispatch(ensureNextWorker);
-                        if (claimCapStep != 0)
+                        if (feedback.IsPending)
                         {
-                            s_semaphore.RecordClaimOutcome(claimCapStep, empty: result == ThreadPoolWorkQueue.DispatchResult.Spurious);
-                            claimCapStep = 0;
+                            s_semaphore.RecordClaimOutcome(feedback, empty: result == ThreadPoolWorkQueue.DispatchResult.Spurious);
+                            feedback = default;
                         }
 
                         switch (result)
@@ -215,6 +217,7 @@ namespace System.Threading
                             case ThreadPoolWorkQueue.DispatchResult.ShouldStop:
                                 // We are above goal and this worker is already removed in the counts.
                                 // Chances to be invited back right away are low, so just park.
+                                numProcessingWork = 0;
                                 return true;
 
                             default:
@@ -239,9 +242,9 @@ namespace System.Threading
                     // See `TryIncrementProcessingWork` for details about Saturated state.
                 } while (!TryRemoveWorkingWorker(threadPoolInstance, out numProcessingWork));
 
-                if (claimCapStep != 0)
+                if (feedback.IsPending)
                 {
-                    s_semaphore.RecordClaimOutcome(claimCapStep, empty: true);
+                    s_semaphore.RecordClaimOutcome(feedback, empty: true);
                 }
 
                 // Spinners have already left NumProcessingWork, so a low processing count alone does not

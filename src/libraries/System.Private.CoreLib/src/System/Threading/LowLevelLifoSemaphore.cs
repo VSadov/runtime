@@ -15,7 +15,7 @@ namespace System.Threading
     /// </summary>
     internal sealed partial class LowLevelLifoSemaphore
     {
-        // Spinning before parking is governed by three decoupled components:
+        // Spinning before parking is governed by five decoupled components:
         //
         // 1. Wake latency estimator (_wakeLatencyUsecScaled):
         //    Tracks an exponential moving average of the time from issuing an OS wake to the woken thread resuming execution
@@ -40,6 +40,26 @@ namespace System.Threading
         //    whose dispatch finds no work steps the cap down by the wasted spin shared across the cap (see WastedSpinCapStep
         //    and RecordClaimOutcome).
         //
+        // 4. Long spinner width (_longSpinnerWidth):
+        //    Parked workers are woken one after another, so a burst of work that needs several of them waits for several wakes. To
+        //    have workers ready for the next burst, a spinner that reaches its spin limit goes on for a long spin if no more
+        //    threads than this width spin (see UnregisterSpinner). That ends at LongSpinLimitWakeFactor times the estimated wake
+        //    latency or at the configured absolute ceiling. The width adapts within [MinLongSpinnerWidth, MaxLongSpinnerWidth] to
+        //    whether the long spins of more than MinLongSpinnerWidth spinners pay off: each moves it up if it was short compared to
+        //    the work that its first dispatch found, and down otherwise (see RecordLongSpin). A thread that parks because it is one
+        //    spinner too many acts as a trial, which moves the width by the long spin that would have claimed its signal.
+        //
+        // 5. Lone long spin score (_loneLongSpinScore):
+        //    The long spins of a lone spinner have to pay off as well, or it would waste them on work that comes at intervals
+        //    longer than they last. One that finds work saves a wake, which is worth LoneLongSpinWakeFactor times the typical wake
+        //    latency of lone spinners (_loneWakeLatencyUsecScaled). Each moves this score up if it took less than it was worth, and
+        //    down otherwise. From half of the full score on, a lone spinner with a reason to expect more work gets a long spin (see
+        //    UnregisterSpinner). Below that, each one that is refused steps the score up a little, which leads to another attempt.
+        //    The score starts at 0, so that the first lone spinners measure that latency.
+        //    Only wakes of refused lone spinners count for it, and it follows their median. The moving average would not do: when
+        //    long spins catch most of the work, the wakes that remain are those of threads that slept long and take longer to
+        //    wake. The average then rises, which would make these long spins look worthwhile whatever they cost.
+        //
         // Times are represented in scaled microseconds (microseconds << UsecScaleShift) to preserve fractional steps.
         private const int UsecScaleShift = 3;
 
@@ -56,6 +76,19 @@ namespace System.Threading
         private const int SpinLowerLimitWakeShift = 2;
         private const int SpinUpperLimitWakeFactor = 4;
         private const int DynamicSpinLimitStepShift = 4;
+
+        // Long spinner width and lone long spin score constants. A long spin that finds work is worth 1/2^LongSpinDispatchShareShift
+        // of the time of the dispatch that follows it, but no more than SpinUpperLimitWakeFactor times the estimated wake latency.
+        // To a lone spinner it is worth LoneLongSpinWakeFactor times the typical wake latency of lone spinners, which moves by
+        // 1/2^LoneWakeLatencyStepShift with each wake that counts. A refused lone spinner gets 1/2^LoneLongSpinRetryShift of the
+        // full score.
+        private const int LongSpinLimitWakeFactor = 16;
+        private const int MinLongSpinnerWidth = 2;
+        private const int MaxLongSpinnerWidth = 8;
+        private const int LongSpinDispatchShareShift = 1;
+        private const int LoneLongSpinWakeFactor = 6;
+        private const int LoneLongSpinRetryShift = 8;
+        private const int LoneWakeLatencyStepShift = 4;
 
         // The first InitialSpins spins poll without reading the clock or yielding (~2.5-3.5 us, within MinSpinLimitUsec).
         private const int InitialSpins = 64;
@@ -82,6 +115,34 @@ namespace System.Threading
         private int _dynamicSpinLimitScaled = MinSpinLimitScaled;
         private int _spinnerCap;
 
+        // Fixed-point number of spinners up to which one may go on for a long spin, in the units of _spinnerCap and updated like it.
+        private int _longSpinnerWidth;
+
+        // Whether the long spins of lone spinners paid off lately, from 0 to SpinnerCapOne; they are open to them from half of that.
+        private int _loneLongSpinScore;
+
+        // Typical (median) wake latency of lone spinners that parked because this score refused them a long spin.
+        private int _loneWakeLatencyUsecScaled;
+
+        // What the first dispatch after a wait decides about the spinner cap and about long spins (see RecordClaimOutcome).
+        internal struct ClaimFeedback
+        {
+            // Spinner-cap step, or 0.
+            internal int CapStep;
+
+            // How long this thread spun beyond its spin limit as a lone spinner or as one of more than MinLongSpinnerWidth, or
+            // would have had to for its signal if the width had let it, or 0 if none of this applies.
+            internal int ExtraSpinScaled;
+
+            // Whether ExtraSpinScaled is about a lone spinner.
+            internal bool IsLone;
+
+            // Timestamp of the claim when ExtraSpinScaled is set.
+            internal long ClaimTick;
+
+            internal readonly bool IsPending => (CapStep | ExtraSpinScaled) != 0;
+        }
+
         // When we need to block threads we use a linked list of per-thread blockers.
         // When we need to wake a worker, we pop the topmost blocker and release it.
         private sealed class LifoBlockerNode
@@ -102,8 +163,11 @@ namespace System.Threading
             // newer waiter, so this node's wake time does not bound when the first signal arrived.
             internal bool _covered;
 
-            // Positive spinner-cap trial step computed on wake for an uncovered cap refusal, or 0.
-            internal int _capStep;
+            // The spin limit at which this thread parked because it was one spinner too many for a long spin, or 0.
+            internal int _trialSpinLimitScaled;
+
+            // Computed on wake for an uncovered node that serves as a trial for the spinner cap or for the long spinner width.
+            internal ClaimFeedback _feedback;
 
             ~LifoBlockerNode()
             {
@@ -145,6 +209,7 @@ namespace System.Threading
             _maxSpinLimitScaled = Math.Max(0, (int)maxSpinLimitUsec) << UsecScaleShift;
 
             _wakeLatencyUsecScaled = DefaultInitialWakeLatencyUsec << UsecScaleShift;
+            _loneWakeLatencyUsecScaled = _wakeLatencyUsecScaled;
 
             _threadWakeCooldownUsec = AppContextConfigHelper.GetInt16ComPlusOrDotNetConfig(
                 "System.Threading.ThreadPool.UnfairSemaphoreWakeCooldown",
@@ -153,10 +218,13 @@ namespace System.Threading
                 false);
 
             // The spinner cap starts at one spinner; the trials of the threads that it refuses raise it to what spinning is worth.
+            // The long spinner width starts at its minimum for the same reason.
             _spinnerCap = SpinnerCapOne;
+            _longSpinnerWidth = MinLongSpinnerWidth << SpinnerCapShift;
         }
 
-        public bool Wait(int timeoutMs, out int claimCapStep)
+        // otherWorkers is the number of workers that were still processing work when the caller stopped doing so.
+        public bool Wait(int timeoutMs, int otherWorkers, out ClaimFeedback feedback)
         {
             Debug.Assert(timeoutMs >= -1);
 
@@ -170,12 +238,12 @@ namespace System.Threading
                 if (countsBeforeUpdate == counts)
                 {
                     // we've consumed a signal
-                    claimCapStep = 0;
+                    feedback = default;
                     return true;
                 }
             }
 
-            return WaitSlow(timeoutMs, out claimCapStep);
+            return WaitSlow(timeoutMs, otherWorkers, out feedback);
         }
 
         public bool WaitNoSpin(int timeoutMs)
@@ -194,7 +262,8 @@ namespace System.Threading
             // caller wants to park the thread.
             MaybeWakeWaiter(counts);
 
-            return WaitAsWaiter(timeoutMs, waitStartTimestamp: 0, refusedByCap: false, out _);
+            return WaitAsWaiter(
+                timeoutMs, waitStartTimestamp: 0, refusedByCap: false, refusedAlone: false, trialSpinLimitScaled: 0, out _);
         }
 
         // If we have signals and have waiters, we need to make sure at least one is waking.
@@ -252,7 +321,13 @@ namespace System.Threading
             while (HasWaitersToWake(counts));
         }
 
-        private bool WaitAsWaiter(int timeoutMs, long waitStartTimestamp, bool refusedByCap, out int claimCapStep)
+        private bool WaitAsWaiter(
+            int timeoutMs,
+            long waitStartTimestamp,
+            bool refusedByCap,
+            bool refusedAlone,
+            int trialSpinLimitScaled,
+            out ClaimFeedback feedback)
         {
             Debug.Assert(timeoutMs > 0 || timeoutMs == -1);
 
@@ -266,7 +341,7 @@ namespace System.Threading
                 // workers that have not been woken for very long time.
                 // We do not need to reduce the timeout after spurious wakes as that will only result
                 // in workers that are woken spuriously to eventually exit and be replaced by new workers.
-                if (!Block(timeoutMs, waitStartTimestamp, refusedByCap, out claimCapStep))
+                if (!Block(timeoutMs, waitStartTimestamp, refusedByCap, refusedAlone, trialSpinLimitScaled, out feedback))
                 {
                     // Unregister the waiter, but do not decrement wake count, the thread did not observe a wake.
                     _separated._counts.InterlockedDecrementWaiterCount();
@@ -276,6 +351,8 @@ namespace System.Threading
                 // A re-park after a spurious wake no longer directly follows the initial spin or cap refusal.
                 waitStartTimestamp = 0;
                 refusedByCap = false;
+                refusedAlone = false;
+                trialSpinLimitScaled = 0;
 
                 // The thread could not obtain work for quite a while. We will require a 4 usec
                 // cooldown before reintroducing the thread. The sleep/wake transition typically
@@ -321,6 +398,12 @@ namespace System.Threading
                             // In a saturated pool there may be little new semaphore traffic, and we'd otherwise keep
                             // sleeping workers counted as running for too long.
                             MaybeWakeWaiter(newCounts);
+
+                            if (feedback.ExtraSpinScaled != 0)
+                            {
+                                feedback.ClaimTick = Stopwatch.GetTimestamp();
+                            }
+
                             return true;
                         }
 
@@ -343,10 +426,16 @@ namespace System.Threading
             MaybeWakeWaiter(counts);
         }
 
-        private bool Block(int timeoutMs, long waitStartTimestamp, bool refusedByCap, out int claimCapStep)
+        private bool Block(
+            int timeoutMs,
+            long waitStartTimestamp,
+            bool refusedByCap,
+            bool refusedAlone,
+            int trialSpinLimitScaled,
+            out ClaimFeedback feedback)
         {
             Debug.Assert(timeoutMs >= -1);
-            claimCapStep = 0;
+            feedback = default;
 
             LifoBlockerNode? blockerNode = t_blockerNode;
             if (blockerNode is null)
@@ -376,6 +465,7 @@ namespace System.Threading
                 // Published under _blockerStackLock for the thread that pops this node in WakeOneCore.
                 blockerNode._waitStartTimestamp = waitStartTimestamp;
                 blockerNode._refusedByCap = refusedByCap;
+                blockerNode._trialSpinLimitScaled = trialSpinLimitScaled;
                 blockerNode._covered = false;
                 if (_blockerStack is not null)
                 {
@@ -421,10 +511,10 @@ namespace System.Threading
                         timeoutMs = 10;
                     }
 
-                    RecordWakeLatency(blockerNode);
+                    RecordWakeLatency(blockerNode, refusedAlone);
 
-                    claimCapStep = blockerNode._capStep;
-                    blockerNode._capStep = 0;
+                    feedback = blockerNode._feedback;
+                    blockerNode._feedback = default;
                 }
                 finally
                 {
@@ -516,8 +606,29 @@ namespace System.Threading
                         long waitStart = top._waitStartTimestamp;
                         bool refusedByCap = top._refusedByCap;
                         bool covered = top._covered;
+                        int trialSpinLimitScaled = top._trialSpinLimitScaled;
 
-                        top._capStep = waitStart != 0 && refusedByCap && !covered ? TrialCapStep(now - waitStart) : 0;
+                        ClaimFeedback feedback = default;
+                        if (refusedByCap && !covered)
+                        {
+                            feedback.CapStep = TrialCapStep(now - waitStart);
+                        }
+                        else if (trialSpinLimitScaled != 0 && !covered)
+                        {
+                            int arrivalScaled = ToScaledUsec(now - waitStart);
+                            int longSpinLimitScaled = LongSpinLimitScaled();
+                            if (arrivalScaled < longSpinLimitScaled)
+                            {
+                                feedback.ExtraSpinScaled = Math.Max(1, arrivalScaled - trialSpinLimitScaled);
+                            }
+                            else
+                            {
+                                // A long spin would have run out before this wake.
+                                RecordLongSpin(longSpinLimitScaled - trialSpinLimitScaled, dispatchScaled: 0, isLone: false);
+                            }
+                        }
+
+                        top._feedback = feedback;
                         top._wakeIssuedTimestamp = now;
                         top._blocker.WakeOne();
 
@@ -574,7 +685,8 @@ namespace System.Threading
 
         // Updates the moving average of wake latency when a thread returns from an OS wake. Samples are clipped at
         // MaxWakeLatencySampleScaled so scheduler preemptions do not skew the estimate of idle-core wake cost.
-        private void RecordWakeLatency(LifoBlockerNode node)
+        // The wake of a lone spinner that was refused a long spin also moves the typical wake latency of lone spinners.
+        private void RecordWakeLatency(LifoBlockerNode node, bool refusedAlone)
         {
             long issued = node._wakeIssuedTimestamp;
             if (issued == 0)
@@ -587,6 +699,14 @@ namespace System.Threading
             int sampleScaled = Math.Min(ToScaledUsec(Stopwatch.GetTimestamp() - issued), MaxWakeLatencySampleScaled);
             int scaled = _wakeLatencyUsecScaled;
             _wakeLatencyUsecScaled = scaled - (scaled >> WakeLatencyAverageShift) + (sampleScaled >> WakeLatencyAverageShift);
+
+            if (refusedAlone)
+            {
+                // Steps of the same size up and down settle at the median, which a few long wakes hardly move.
+                int typical = _loneWakeLatencyUsecScaled;
+                int step = Math.Max(1, typical >> LoneWakeLatencyStepShift);
+                _loneWakeLatencyUsecScaled = sampleScaled > typical ? typical + step : Math.Max(0, typical - step);
+            }
         }
 
         // Converts a Stopwatch interval to scaled microseconds, clamping at one second to prevent 64-bit multiplication overflow.
@@ -650,11 +770,20 @@ namespace System.Threading
 
         // Applies the deferred spinner-cap adjustment once the worker's first dispatch after claiming a signal completes:
         // a cap-refused trial that found work steps the cap up (capStep > 0); a spin claim that found no work steps it down (capStep < 0).
-        internal void RecordClaimOutcome(int capStep, bool empty)
+        // The outcome of a long spin or of a trial for one moves the long spinner width or, for a lone spinner, the lone long spin score.
+        internal void RecordClaimOutcome(in ClaimFeedback feedback, bool empty)
         {
-            if (capStep > 0 ? !empty : empty)
+            if (feedback.CapStep > 0 ? !empty : empty)
             {
-                MoveSpinnerCap(capStep);
+                MoveSpinnerCap(feedback.CapStep);
+            }
+
+            if (feedback.ExtraSpinScaled != 0)
+            {
+                RecordLongSpin(
+                    feedback.ExtraSpinScaled,
+                    dispatchScaled: empty ? 0 : ToScaledUsec(Stopwatch.GetTimestamp() - feedback.ClaimTick),
+                    feedback.IsLone);
             }
         }
 
@@ -690,6 +819,54 @@ namespace System.Threading
             if (newCap != cap)
             {
                 _spinnerCap = newCap;
+            }
+        }
+
+        // --- Long spinner width control ---
+
+        // Long spin limit, measured like the spin limit from the start of the spin.
+        private int LongSpinLimitScaled() =>
+            Math.Min(_maxSpinLimitScaled, _wakeLatencyUsecScaled * LongSpinLimitWakeFactor);
+
+        // How many threads may spin, the asking one included, for it to go on for a long spin.
+        private int LongSpinnerWidth() => (_longSpinnerWidth + SpinnerCapOne / 2) >> SpinnerCapShift;
+
+        // Moves the width after a long spin of one of more than MinLongSpinnerWidth spinners, or after a wait that shows how it would
+        // have gone, and the score of the lone spinners after a long spin of one of them. dispatchScaled is the time of the dispatch
+        // that the spin led to, 0 if that found no work or if there was none. Finding work is worth a fixed number of wakes to a lone
+        // spinner, since the signal would have needed one otherwise. To the others it is worth a share of the dispatch, but no more
+        // than the longest regular spin, so that one long or blocking work item does not pay for many long spins. The step is
+        // 1/2^SpinnerCapStepShift spinner per wake latency that the spin was shorter or longer than this.
+        private void RecordLongSpin(int extraSpinScaled, int dispatchScaled, bool isLone)
+        {
+            int wakeLatencyScaled = isLone
+                ? Math.Max(1 << UsecScaleShift, _loneWakeLatencyUsecScaled)
+                : CapStepWakeLatencyScaled();
+            int worthScaled = isLone
+                ? (dispatchScaled != 0 ? wakeLatencyScaled * LoneLongSpinWakeFactor : 0)
+                : Math.Min(dispatchScaled >> LongSpinDispatchShareShift, wakeLatencyScaled * SpinUpperLimitWakeFactor);
+            int step = (worthScaled - Math.Max(0, extraSpinScaled)) * (SpinnerCapOne >> SpinnerCapStepShift) / wakeLatencyScaled;
+            if (isLone)
+            {
+                MoveLoneLongSpinScore(step);
+                return;
+            }
+
+            int width = _longSpinnerWidth;
+            int newWidth = Math.Clamp(width + step, MinLongSpinnerWidth << SpinnerCapShift, MaxLongSpinnerWidth << SpinnerCapShift);
+            if (newWidth != width)
+            {
+                _longSpinnerWidth = newWidth;
+            }
+        }
+
+        private void MoveLoneLongSpinScore(int step)
+        {
+            int score = _loneLongSpinScore;
+            int newScore = Math.Clamp(score + step, 0, SpinnerCapOne);
+            if (newScore != score)
+            {
+                _loneLongSpinScore = newScore;
             }
         }
 
