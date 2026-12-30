@@ -80,6 +80,7 @@ internal sealed partial class LowLevelLifoSemaphore
             long waitStartTick = Stopwatch.GetTimestamp();
             int spinLimitScaled = SpinLimitScaled();
             long spinLimitTicks = ScaledUsecToTicks(spinLimitScaled);
+            long longSpinLimitTicks = ScaledUsecToTicks(LongSpinLimitScaled());
 
             // Poll without reading the clock or yielding for InitialSpins, then check the deadline on each subsequent poll
             // and yield once per SpinsPerYield spins. The backoff ceiling follows the spinner count last observed.
@@ -113,9 +114,16 @@ internal sealed partial class LowLevelLifoSemaphore
                     continue;
                 }
 
-                if (Stopwatch.GetTimestamp() - waitStartTick >= spinLimitTicks)
+                long spinTicks = Stopwatch.GetTimestamp() - waitStartTick;
+                if (spinTicks >= spinLimitTicks)
                 {
-                    break;
+                    if (counts.SpinnerCount > MaxLongSpinners || spinTicks >= longSpinLimitTicks)
+                    {
+                        break;
+                    }
+
+                    // One of the last few spinners goes on for a long spin.
+                    spinLimitTicks = longSpinLimitTicks;
                 }
 
                 if (spinsSinceYield >= SpinsPerYield)
@@ -189,7 +197,8 @@ internal sealed partial class LowLevelLifoSemaphore
         long arrivalTicks = Stopwatch.GetTimestamp() - spinStartTick;
         RecordSpinArrival(arrivalTicks);
 
-        // Cap the charged spin time at spinLimitScaled so off-CPU preemption time is not counted as wasted spinning.
+        // Cap the charged spin time at spinLimitScaled so off-CPU preemption time is not counted as wasted spinning. The rest of a
+        // long spin is not charged either, as the spinner cap only decides which threads start spinning.
         return WastedSpinCapStep(Math.Max(1, Math.Min(ToScaledUsec(arrivalTicks), spinLimitScaled)));
     }
 

@@ -15,7 +15,7 @@ namespace System.Threading
     /// </summary>
     internal sealed partial class LowLevelLifoSemaphore
     {
-        // Spinning before parking is governed by three decoupled components:
+        // Spinning before parking is governed by four decoupled components:
         //
         // 1. Wake latency estimator (_wakeLatencyUsecScaled):
         //    Tracks an exponential moving average of the time from issuing an OS wake to the woken thread resuming execution
@@ -40,6 +40,13 @@ namespace System.Threading
         //    whose dispatch finds no work steps the cap down by the wasted spin shared across the cap (see WastedSpinCapStep
         //    and RecordClaimOutcome).
         //
+        // 4. Long spins (MaxLongSpinners):
+        //    Parked workers are woken one after another, so work that finds all of them parked waits for a wake, and work that
+        //    needs a second worker waits for two. To bridge longer gaps between work, a spinner that reaches its spin limit goes
+        //    on if no more than MaxLongSpinners threads spin, itself included. The long spin ends at LongSpinLimitWakeFactor times
+        //    the estimated wake latency or at the configured absolute ceiling. It can keep a processor busy for as long as work
+        //    arrives in such gaps, so only a few threads may do it.
+        //
         // Times are represented in scaled microseconds (microseconds << UsecScaleShift) to preserve fractional steps.
         private const int UsecScaleShift = 3;
 
@@ -56,6 +63,10 @@ namespace System.Threading
         private const int SpinLowerLimitWakeShift = 2;
         private const int SpinUpperLimitWakeFactor = 4;
         private const int DynamicSpinLimitStepShift = 4;
+
+        // Long spin constants.
+        private const int MaxLongSpinners = 2;
+        private const int LongSpinLimitWakeFactor = 16;
 
         // The first InitialSpins spins poll without reading the clock or yielding (~2.5-3.5 us, within MinSpinLimitUsec).
         private const int InitialSpins = 64;
@@ -604,6 +615,10 @@ namespace System.Threading
         // Cut-off of pointless spinning: SpinUpperLimitWakeFactor * W, capped at _maxSpinLimitScaled.
         private int SpinUpperLimitScaled() =>
             Math.Min(_maxSpinLimitScaled, _wakeLatencyUsecScaled * SpinUpperLimitWakeFactor);
+
+        // Limit of a long spin, also from the start of the spin: LongSpinLimitWakeFactor * W, capped at _maxSpinLimitScaled.
+        private int LongSpinLimitScaled() =>
+            Math.Min(_maxSpinLimitScaled, _wakeLatencyUsecScaled * LongSpinLimitWakeFactor);
 
         // Active spin limit for a spin starting now, or 0 when spinning is disabled.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
