@@ -166,8 +166,9 @@ namespace System.Threading
             // The spin limit at which this thread parked because it was one spinner too many for a long spin, or 0.
             internal int _trialSpinLimitScaled;
 
-            // Computed on wake for an uncovered node that serves as a trial for the spinner cap or for the long spinner width.
-            internal ClaimFeedback _feedback;
+            // Computed on wake for an uncovered node that serves as a trial: the step of the spinner cap if _refusedByCap, otherwise the
+            // extra spin time that would have caught the signal. 0 if there is nothing to report.
+            internal int _trialResult;
 
             ~LifoBlockerNode()
             {
@@ -513,8 +514,10 @@ namespace System.Threading
 
                     RecordWakeLatency(blockerNode, refusedAlone);
 
-                    feedback = blockerNode._feedback;
-                    blockerNode._feedback = default;
+                    int trialResult = blockerNode._trialResult;
+                    blockerNode._trialResult = 0;
+                    feedback.CapStep = refusedByCap ? trialResult : 0;
+                    feedback.ExtraSpinScaled = refusedByCap ? 0 : trialResult;
                 }
                 finally
                 {
@@ -608,10 +611,10 @@ namespace System.Threading
                         bool covered = top._covered;
                         int trialSpinLimitScaled = top._trialSpinLimitScaled;
 
-                        ClaimFeedback feedback = default;
+                        int trialResult = 0;
                         if (refusedByCap && !covered)
                         {
-                            feedback.CapStep = TrialCapStep(now - waitStart);
+                            trialResult = TrialCapStep(now - waitStart);
                         }
                         else if (trialSpinLimitScaled != 0 && !covered)
                         {
@@ -619,7 +622,7 @@ namespace System.Threading
                             int longSpinLimitScaled = LongSpinLimitScaled();
                             if (arrivalScaled < longSpinLimitScaled)
                             {
-                                feedback.ExtraSpinScaled = Math.Max(1, arrivalScaled - trialSpinLimitScaled);
+                                trialResult = Math.Max(1, arrivalScaled - trialSpinLimitScaled);
                             }
                             else
                             {
@@ -628,7 +631,7 @@ namespace System.Threading
                             }
                         }
 
-                        top._feedback = feedback;
+                        top._trialResult = trialResult;
                         top._wakeIssuedTimestamp = now;
                         top._blocker.WakeOne();
 
