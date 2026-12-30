@@ -158,11 +158,11 @@ internal sealed partial class LowLevelLifoSemaphore
         feedback = default;
 
         // A thread that does not want to block and one that already is in a long spin get none.
-        bool hasTimeLeft = false;
+        long longSpinLimitTicks = 0;
         if (timeoutMs != 0 && context.LongSpinnerCount == 0)
         {
             context.LongSpinLimitScaled = LongSpinLimitScaled();
-            hasTimeLeft = spinTicks < ScaledUsecToTicks(context.LongSpinLimitScaled);
+            longSpinLimitTicks = ScaledUsecToTicks(context.LongSpinLimitScaled);
         }
 
         // A lone spinner needs a reason for a long spin: other workers were processing work when it became idle, so more may follow,
@@ -177,6 +177,7 @@ internal sealed partial class LowLevelLifoSemaphore
         while (true)
         {
             int spinnerCount = counts.SpinnerCount;
+            bool hasTimeLeft = spinTicks < longSpinLimitTicks;
             if (hasTimeLeft && counts.SignalCount == 0 && spinnerCount >= minSpinners && spinnerCount <= width)
             {
                 context.LongSpinnerCount = spinnerCount;
@@ -235,6 +236,9 @@ internal sealed partial class LowLevelLifoSemaphore
             if (countsBeforeUpdate.SignalCount == 0)
             {
                 Backoff.Exponential(collisionCount++);
+
+                // The backoff or a preemption may have used up the time for a long spin.
+                spinTicks = Stopwatch.GetTimestamp() - context.StartTick;
                 counts = _separated._counts.ReadAtomic();
             }
             else
