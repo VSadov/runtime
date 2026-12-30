@@ -610,15 +610,15 @@ namespace System.Threading
                         bool refusedByCap = top._refusedByCap;
                         bool covered = top._covered;
                         int trialSpinLimitScaled = top._trialSpinLimitScaled;
+                        int arrivalScaled = ToScaledUsec(now - waitStart);
 
                         int trialResult = 0;
                         if (refusedByCap && !covered)
                         {
-                            trialResult = TrialCapStep(now - waitStart);
+                            trialResult = TrialCapStep(arrivalScaled);
                         }
                         else if (trialSpinLimitScaled != 0 && !covered)
                         {
-                            int arrivalScaled = ToScaledUsec(now - waitStart);
                             int longSpinLimitScaled = LongSpinLimitScaled();
                             if (arrivalScaled < longSpinLimitScaled)
                             {
@@ -637,7 +637,7 @@ namespace System.Threading
 
                         if (waitStart != 0 && !refusedByCap)
                         {
-                            RecordSpinArrival(now - waitStart, covered);
+                            RecordSpinArrival(arrivalScaled, covered);
                         }
                     }
                 }
@@ -737,15 +737,14 @@ namespace System.Threading
         // or wake-issue time for a spin that timed out and parked). Arrivals in (limit / 2, upper) step up by W / 16; arrivals
         // at or past upper step down by limit / 16 unless the parked node was covered by a newer LIFO waiter (which consumed any
         // intermediate signals, so this node's wake time does not bound when the first signal arrived).
-        private void RecordSpinArrival(long arrivalTicks, bool covered = false)
+        private void RecordSpinArrival(int arrivalScaled, bool covered = false)
         {
-            int arrival = ToScaledUsec(arrivalTicks);
             int lower = SpinLowerLimitScaled();
             int upper = Math.Max(lower, SpinUpperLimitScaled());
             int limit = Math.Clamp(_dynamicSpinLimitScaled, lower, upper);
 
             int newLimit;
-            if (arrival >= upper)
+            if (arrivalScaled >= upper)
             {
                 if (covered)
                 {
@@ -754,7 +753,7 @@ namespace System.Threading
 
                 newLimit = Math.Max(lower, limit - Math.Max(1, limit >> DynamicSpinLimitStepShift));
             }
-            else if (arrival > limit / 2)
+            else if (arrivalScaled > limit / 2)
             {
                 newLimit = Math.Min(upper, limit + Math.Max(1, _wakeLatencyUsecScaled >> DynamicSpinLimitStepShift));
             }
@@ -803,15 +802,14 @@ namespace System.Threading
 
         // Positive cap step when an uncovered cap-refused thread is woken within the current spin limit: one spinner (SpinnerCapOne)
         // discounted by the spin cost (1/2^SpinnerCapStepShift spinner per W) that catching the signal by spinning would have spent.
-        private int TrialCapStep(long arrivalTicks)
+        private int TrialCapStep(int arrivalScaled)
         {
-            int arrival = ToScaledUsec(arrivalTicks);
-            if (arrival >= SpinLimitScaled())
+            if (arrivalScaled >= SpinLimitScaled())
             {
                 return 0;
             }
 
-            int spinCost = (int)((long)arrival * (SpinnerCapOne >> SpinnerCapStepShift) / CapStepWakeLatencyScaled());
+            int spinCost = (int)((long)arrivalScaled * (SpinnerCapOne >> SpinnerCapStepShift) / CapStepWakeLatencyScaled());
             return Math.Max(0, SpinnerCapOne - spinCost);
         }
 

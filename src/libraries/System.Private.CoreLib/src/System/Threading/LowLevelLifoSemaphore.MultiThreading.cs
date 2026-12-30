@@ -255,11 +255,10 @@ internal sealed partial class LowLevelLifoSemaphore
     private void RecordSpinClaim(long spinStartTick, int spinLimitScaled, int longSpinnerCount, out ClaimFeedback feedback)
     {
         long claimTick = Stopwatch.GetTimestamp();
-        long arrivalTicks = claimTick - spinStartTick;
-        RecordSpinArrival(arrivalTicks);
+        int arrivalScaled = ToScaledUsec(claimTick - spinStartTick);
+        RecordSpinArrival(arrivalScaled);
 
         // Cap the charged spin times at the limits so off-CPU preemption time is not counted as wasted spinning.
-        int arrivalScaled = ToScaledUsec(arrivalTicks);
         feedback = default;
         feedback.CapStep = WastedSpinCapStep(Math.Max(1, Math.Min(arrivalScaled, spinLimitScaled)));
         if (IsLongSpinRecorded(longSpinnerCount))
