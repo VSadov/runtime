@@ -53,9 +53,9 @@ namespace System.Threading
         //    The long spins of a lone spinner have to pay off as well, or it would waste them on work that comes at intervals
         //    longer than they last. One that finds work saves a wake, which is worth LoneLongSpinWakeFactor times the typical wake
         //    latency of lone spinners (_loneWakeLatencyUsecScaled). Each moves this score up if it took less than it was worth, and
-        //    down otherwise. From half of the full score on, a lone spinner with a reason to expect more work gets a long spin (see
-        //    UnregisterSpinner). Below that, each one that is refused steps the score up a little, which leads to another attempt.
-        //    The score starts at 0, so that the first lone spinners measure that latency.
+        //    down otherwise (see RecordLoneLongSpin). From half of the full score on, a lone spinner with a reason to expect more
+        //    work gets a long spin (see UnregisterSpinner). Below that, each one that is refused steps the score up a little, which
+        //    leads to another attempt. The score starts at 0, so that the first lone spinners measure that latency.
         //    Only wakes of refused lone spinners count for it, and it follows their median. The moving average would not do: when
         //    long spins catch most of the work, the wakes that remain are those of threads that slept long and take longer to
         //    wake. The average then rises, which would make these long spins look worthwhile whatever they cost.
@@ -680,7 +680,7 @@ namespace System.Threading
                         else
                         {
                             // A long spin would have run out before this wake.
-                            RecordLongSpin(context.LongSpinLimitScaled - context.SpinLimitScaled, dispatchScaled: 0, isLone: false);
+                            RecordLongSpin(context.LongSpinLimitScaled - context.SpinLimitScaled, dispatchScaled: 0);
                         }
                     }
 
@@ -777,12 +777,14 @@ namespace System.Threading
                 MoveSpinnerCap(feedback.CapStep);
             }
 
-            if (feedback.ExtraSpinScaled != 0)
+            if (feedback.IsLone)
             {
-                RecordLongSpin(
-                    feedback.ExtraSpinScaled,
-                    dispatchScaled: empty ? 0 : ToScaledUsec(Stopwatch.GetTimestamp() - feedback.ClaimTick),
-                    feedback.IsLone);
+                RecordLoneLongSpin(feedback.ExtraSpinScaled, foundWork: !empty);
+            }
+            else if (feedback.ExtraSpinScaled != 0)
+            {
+                int dispatchScaled = empty ? 0 : ToScaledUsec(Stopwatch.GetTimestamp() - feedback.ClaimTick);
+                RecordLongSpin(feedback.ExtraSpinScaled, dispatchScaled);
             }
         }
 
@@ -821,7 +823,7 @@ namespace System.Threading
             }
         }
 
-        // --- Long spinner width control ---
+        // --- Long spinner width and lone long spin score control ---
 
         // Long spin limit, measured like the spin limit from the start of the spin.
         private int LongSpinLimitScaled() =>
@@ -831,25 +833,15 @@ namespace System.Threading
         private int LongSpinnerWidth() => (_longSpinnerWidth + SpinnerCapOne / 2) >> SpinnerCapShift;
 
         // Moves the width after a long spin of one of more than MinLongSpinnerWidth spinners, or after a wait that shows how it would
-        // have gone, and the score of the lone spinners after a long spin of one of them. dispatchScaled is the time of the dispatch
-        // that the spin led to, 0 if that found no work or if there was none. Finding work is worth a fixed number of wakes to a lone
-        // spinner, since the signal would have needed one otherwise. To the others it is worth a share of the dispatch, but no more
-        // than the longest regular spin, so that one long or blocking work item does not pay for many long spins. The step is
-        // 1/2^SpinnerCapStepShift spinner per wake latency that the spin was shorter or longer than this.
-        private void RecordLongSpin(int extraSpinScaled, int dispatchScaled, bool isLone)
+        // have gone. dispatchScaled is the time of the dispatch that the spin led to, 0 if that found no work or if there was none.
+        // The spin is worth a share of the dispatch, but no more than the longest regular spin, so that one long or blocking work
+        // item does not pay for many long spins. The step is 1/2^SpinnerCapStepShift spinner per wake latency that the spin was
+        // shorter or longer than this.
+        private void RecordLongSpin(int extraSpinScaled, int dispatchScaled)
         {
-            int wakeLatencyScaled = isLone
-                ? Math.Max(1 << UsecScaleShift, _loneWakeLatencyUsecScaled)
-                : CapStepWakeLatencyScaled();
-            int worthScaled = isLone
-                ? (dispatchScaled != 0 ? wakeLatencyScaled * LoneLongSpinWakeFactor : 0)
-                : Math.Min(dispatchScaled >> LongSpinDispatchShareShift, wakeLatencyScaled * SpinUpperLimitWakeFactor);
-            int step = (worthScaled - Math.Max(0, extraSpinScaled)) * (SpinnerCapOne >> SpinnerCapStepShift) / wakeLatencyScaled;
-            if (isLone)
-            {
-                MoveLoneLongSpinScore(step);
-                return;
-            }
+            int wakeLatencyScaled = CapStepWakeLatencyScaled();
+            int worthScaled = Math.Min(dispatchScaled >> LongSpinDispatchShareShift, wakeLatencyScaled * SpinUpperLimitWakeFactor);
+            int step = (worthScaled - extraSpinScaled) * (SpinnerCapOne >> SpinnerCapStepShift) / wakeLatencyScaled;
 
             int width = _longSpinnerWidth;
             int newWidth = Math.Clamp(width + step, MinLongSpinnerWidth << SpinnerCapShift, MaxLongSpinnerWidth << SpinnerCapShift);
@@ -857,6 +849,15 @@ namespace System.Threading
             {
                 _longSpinnerWidth = newWidth;
             }
+        }
+
+        // Moves the score after the long spin of a lone spinner, by the same step. Finding work is worth a fixed number of wakes to it,
+        // however long that work takes, since the signal would have needed one otherwise.
+        private void RecordLoneLongSpin(int extraSpinScaled, bool foundWork)
+        {
+            int wakeLatencyScaled = Math.Max(1 << UsecScaleShift, _loneWakeLatencyUsecScaled);
+            int worthScaled = foundWork ? wakeLatencyScaled * LoneLongSpinWakeFactor : 0;
+            MoveLoneLongSpinScore((worthScaled - extraSpinScaled) * (SpinnerCapOne >> SpinnerCapStepShift) / wakeLatencyScaled);
         }
 
         private void MoveLoneLongSpinScore(int step)

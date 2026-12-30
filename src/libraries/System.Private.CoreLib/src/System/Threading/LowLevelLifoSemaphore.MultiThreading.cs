@@ -205,12 +205,13 @@ internal sealed partial class LowLevelLifoSemaphore
                 }
 
                 RecordSpinRunOut(context.SpinLimitScaled);
-                if (IsLongSpinRecorded(context.LongSpinnerCount))
+                if (context.LongSpinnerCount == 1)
                 {
-                    RecordLongSpin(
-                        context.LongSpinLimitScaled - context.SpinLimitScaled,
-                        dispatchScaled: 0,
-                        isLone: context.LongSpinnerCount == 1);
+                    RecordLoneLongSpin(context.LongSpinLimitScaled - context.SpinLimitScaled, foundWork: false);
+                }
+                else if (context.LongSpinnerCount > MinLongSpinnerWidth)
+                {
+                    RecordLongSpin(context.LongSpinLimitScaled - context.SpinLimitScaled, dispatchScaled: 0);
                 }
 
                 if (timeoutMs == 0)
@@ -258,17 +259,15 @@ internal sealed partial class LowLevelLifoSemaphore
         // Cap the charged spin times at the limits so off-CPU preemption time is not counted as wasted spinning.
         feedback = default;
         feedback.CapStep = WastedSpinCapStep(Math.Max(1, Math.Min(arrivalScaled, context.SpinLimitScaled)));
-        if (IsLongSpinRecorded(context.LongSpinnerCount))
+
+        // The long spins of two spinners are always open to them, so their outcome decides nothing.
+        if (context.LongSpinnerCount == 1 || context.LongSpinnerCount > MinLongSpinnerWidth)
         {
             feedback.ExtraSpinScaled = Math.Max(1, Math.Min(arrivalScaled, context.LongSpinLimitScaled) - context.SpinLimitScaled);
             feedback.IsLone = context.LongSpinnerCount == 1;
             feedback.ClaimTick = claimTick;
         }
     }
-
-    // The long spins of two spinners are always open to them, so their outcome decides nothing.
-    private static bool IsLongSpinRecorded(int longSpinnerCount) =>
-        longSpinnerCount == 1 || longSpinnerCount > MinLongSpinnerWidth;
 
     // Converts scaled microseconds to a Stopwatch interval.
     private static long ScaledUsecToTicks(int scaled) =>
