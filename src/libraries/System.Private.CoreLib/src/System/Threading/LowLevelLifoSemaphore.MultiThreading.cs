@@ -63,7 +63,12 @@ internal sealed partial class LowLevelLifoSemaphore
                         return true;
                     }
 
-                    WaitContext refused = new() { StartTick = Stopwatch.GetTimestamp(), Reason = ParkReason.CapTrial };
+                    WaitContext refused = new()
+                    {
+                        StartTick = Stopwatch.GetTimestamp(),
+                        SpinLimitScaled = SpinLimitScaled(),
+                        Reason = ParkReason.CapTrial,
+                    };
                     return WaitAsWaiter(timeoutMs, refused, out feedback);
                 }
 
@@ -202,7 +207,9 @@ internal sealed partial class LowLevelLifoSemaphore
                 if (IsLongSpinRecorded(context.LongSpinnerCount))
                 {
                     RecordLongSpin(
-                        LongSpinLimitScaled() - context.SpinLimitScaled, dispatchScaled: 0, isLone: context.LongSpinnerCount == 1);
+                        context.LongSpinLimitScaled - context.SpinLimitScaled,
+                        dispatchScaled: 0,
+                        isLone: context.LongSpinnerCount == 1);
                 }
 
                 if (timeoutMs == 0)
@@ -249,7 +256,7 @@ internal sealed partial class LowLevelLifoSemaphore
         feedback.CapStep = WastedSpinCapStep(Math.Max(1, Math.Min(arrivalScaled, context.SpinLimitScaled)));
         if (IsLongSpinRecorded(context.LongSpinnerCount))
         {
-            feedback.ExtraSpinScaled = Math.Max(1, Math.Min(arrivalScaled, LongSpinLimitScaled()) - context.SpinLimitScaled);
+            feedback.ExtraSpinScaled = Math.Max(1, Math.Min(arrivalScaled, context.LongSpinLimitScaled) - context.SpinLimitScaled);
             feedback.IsLone = context.LongSpinnerCount == 1;
             feedback.ClaimTick = claimTick;
         }

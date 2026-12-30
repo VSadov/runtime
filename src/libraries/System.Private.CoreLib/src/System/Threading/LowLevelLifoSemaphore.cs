@@ -34,11 +34,11 @@ namespace System.Threading
         //
         // 3. Concurrent spinner cap (_spinnerCap):
         //    Limits how many threads spin simultaneously; threads arriving when SpinnerCount has reached the cap register
-        //    directly as waiters without spinning. A refused thread acts as a trial for raising the cap: if an uncapped wake
-        //    arrives before the current spin limit and its first dispatch finds work, the cap steps up by one spinner less the
-        //    spin cost that catch would have incurred (see TrialCapStep). Conversely, a spin that times out or claims a signal
-        //    whose dispatch finds no work steps the cap down by the wasted spin shared across the cap (see WastedSpinCapStep
-        //    and RecordClaimOutcome).
+        //    directly as waiters without spinning. A refused thread acts as a trial for raising the cap: if it is woken within the
+        //    spin limit that it would have had and its first dispatch finds work, the cap steps up by one spinner less the spin
+        //    cost that catch would have incurred (see TrialCapStep). Conversely, a spin that times out or claims a signal whose
+        //    dispatch finds no work steps the cap down by the wasted spin shared across the cap (see WastedSpinCapStep and
+        //    RecordClaimOutcome).
         //
         // 4. Long spinner width (_longSpinnerWidth):
         //    Parked workers are woken one after another, so a burst of work that needs several of them waits for several wakes. To
@@ -168,7 +168,8 @@ namespace System.Threading
             // When the spin started or was refused by the spinner cap.
             internal long StartTick;
 
-            // The limits of the spin, both from StartTick. The one for a long spin is set when the spin limit was reached.
+            // The limits of the spin, both from StartTick. The one for a long spin is set when the spin limit was reached. The
+            // outcome is judged by these, as the estimates that they were calculated from may have changed by then.
             internal int SpinLimitScaled;
             internal int LongSpinLimitScaled;
 
@@ -666,21 +667,20 @@ namespace System.Threading
                 int arrivalScaled = ToScaledUsec(issued - context.StartTick);
                 if (context.Reason == ParkReason.CapTrial)
                 {
-                    feedback.CapStep = covered ? 0 : TrialCapStep(arrivalScaled);
+                    feedback.CapStep = covered ? 0 : TrialCapStep(arrivalScaled, context.SpinLimitScaled);
                 }
                 else
                 {
                     if (context.Reason == ParkReason.WidthTrial && !covered)
                     {
-                        int longSpinLimitScaled = LongSpinLimitScaled();
-                        if (arrivalScaled < longSpinLimitScaled)
+                        if (arrivalScaled < context.LongSpinLimitScaled)
                         {
                             feedback.ExtraSpinScaled = Math.Max(1, arrivalScaled - context.SpinLimitScaled);
                         }
                         else
                         {
                             // A long spin would have run out before this wake.
-                            RecordLongSpin(longSpinLimitScaled - context.SpinLimitScaled, dispatchScaled: 0, isLone: false);
+                            RecordLongSpin(context.LongSpinLimitScaled - context.SpinLimitScaled, dispatchScaled: 0, isLone: false);
                         }
                     }
 
@@ -797,11 +797,12 @@ namespace System.Threading
             return -(int)Math.Clamp((long)wastedScaled * (SpinnerCapOne >> SpinnerCapStepShift) / divisor, 1, int.MaxValue);
         }
 
-        // Positive cap step when an uncovered cap-refused thread is woken within the current spin limit: one spinner (SpinnerCapOne)
-        // discounted by the spin cost (1/2^SpinnerCapStepShift spinner per W) that catching the signal by spinning would have spent.
-        private int TrialCapStep(int arrivalScaled)
+        // Positive cap step when an uncovered cap-refused thread is woken within the spin limit that it would have had: one spinner
+        // (SpinnerCapOne) discounted by the spin cost (1/2^SpinnerCapStepShift spinner per W) that catching the signal by spinning
+        // would have spent.
+        private int TrialCapStep(int arrivalScaled, int spinLimitScaled)
         {
-            if (arrivalScaled >= SpinLimitScaled())
+            if (arrivalScaled >= spinLimitScaled)
             {
                 return 0;
             }
