@@ -63,13 +63,8 @@ internal sealed partial class LowLevelLifoSemaphore
                         return true;
                     }
 
-                    return WaitAsWaiter(
-                        timeoutMs,
-                        Stopwatch.GetTimestamp(),
-                        refusedByCap: true,
-                        refusedAlone: false,
-                        trialSpinLimitScaled: 0,
-                        out feedback);
+                    WaitContext refused = new() { StartTick = Stopwatch.GetTimestamp(), Reason = ParkReason.CapTrial };
+                    return WaitAsWaiter(timeoutMs, refused, out feedback);
                 }
 
                 if (countsBeforeUpdate.SignalCount == 0)
@@ -83,12 +78,8 @@ internal sealed partial class LowLevelLifoSemaphore
                 }
             }
 
-            long waitStartTick = Stopwatch.GetTimestamp();
-            int spinLimitScaled = SpinLimitScaled();
-            long spinLimitTicks = ScaledUsecToTicks(spinLimitScaled);
-
-            // How many threads spun when this one went on for a long spin, or 0 before that.
-            int longSpinnerCount = 0;
+            WaitContext context = new() { StartTick = Stopwatch.GetTimestamp(), SpinLimitScaled = SpinLimitScaled() };
+            long spinLimitTicks = ScaledUsecToTicks(context.SpinLimitScaled);
 
             // Poll without reading the clock or yielding for InitialSpins, then check the deadline on each subsequent poll
             // and yield once per SpinsPerYield spins. The backoff ceiling follows the spinner count last observed.
@@ -110,7 +101,7 @@ internal sealed partial class LowLevelLifoSemaphore
                     Counts countsBeforeUpdate = _separated._counts.InterlockedCompareExchange(newCounts, counts);
                     if (countsBeforeUpdate == counts)
                     {
-                        RecordSpinClaim(waitStartTick, spinLimitScaled, longSpinnerCount, out feedback);
+                        RecordSpinClaim(in context, out feedback);
                         return true;
                     }
 
@@ -122,27 +113,17 @@ internal sealed partial class LowLevelLifoSemaphore
                     continue;
                 }
 
-                long spinTicks = Stopwatch.GetTimestamp() - waitStartTick;
+                long spinTicks = Stopwatch.GetTimestamp() - context.StartTick;
                 if (spinTicks >= spinLimitTicks)
                 {
-                    // The long spin limit counts from waitStartTick as well. A thread that does not want to block and one that already
-                    // is in a long spin get none.
-                    long longSpinLimitTicks = timeoutMs != 0 && longSpinnerCount == 0 ? ScaledUsecToTicks(LongSpinLimitScaled()) : 0;
-                    bool? result = UnregisterSpinner(
-                        timeoutMs,
-                        waitStartTick,
-                        spinLimitScaled,
-                        hasTimeLeft: spinTicks < longSpinLimitTicks,
-                        otherWorkers,
-                        ref longSpinnerCount,
-                        out feedback);
+                    bool? result = UnregisterSpinner(timeoutMs, otherWorkers, spinTicks, ref context, out feedback);
                     if (result.HasValue)
                     {
                         return result.GetValueOrDefault();
                     }
 
                     // Still registered as a spinner.
-                    spinLimitTicks = longSpinLimitTicks;
+                    spinLimitTicks = ScaledUsecToTicks(context.LongSpinLimitScaled);
                 }
 
                 if (spinsSinceYield >= SpinsPerYield)
@@ -158,26 +139,32 @@ internal sealed partial class LowLevelLifoSemaphore
 
     // Atomically unregisters a spinner that reached its limit and either claims a signal that arrived since the last check or
     // registers as a waiter, ensuring no signal counted against this spinner is left without a wake.
-    // Returns null, leaving the spinner registered for a long spin and setting longSpinnerCount, if there is no signal, this thread
-    // is one of a few spinners, and hasTimeLeft, which says that the long spin limit has not passed. A thread that was off-CPU for
-    // that long could not have had a long spin, so it says nothing about them.
+    // Returns null, leaving the spinner registered for a long spin, if there is no signal, this thread is one of a few spinners, and
+    // the long spin limit has not passed. A thread that was off-CPU for that long could not have had a long spin, so it says nothing
+    // about them.
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool? UnregisterSpinner(
         int timeoutMs,
-        long waitStartTick,
-        int spinLimitScaled,
-        bool hasTimeLeft,
         int otherWorkers,
-        ref int longSpinnerCount,
+        long spinTicks,
+        ref WaitContext context,
         out ClaimFeedback feedback)
     {
         feedback = default;
+
+        // A thread that does not want to block and one that already is in a long spin get none.
+        bool hasTimeLeft = false;
+        if (timeoutMs != 0 && context.LongSpinnerCount == 0)
+        {
+            context.LongSpinLimitScaled = LongSpinLimitScaled();
+            hasTimeLeft = spinTicks < ScaledUsecToTicks(context.LongSpinLimitScaled);
+        }
 
         // A lone spinner needs a reason for a long spin: other workers were processing work when it became idle, so more may follow,
         // recent signals have raised the spin limit, and such spins paid off lately. A second spinner is a reason as well, as the work
         // kept more than one busy.
         int width = LongSpinnerWidth();
-        bool mayGoOnAlone = otherWorkers > 0 && spinLimitScaled >= SpinLowerLimitScaled() + (_wakeLatencyUsecScaled >> 2);
+        bool mayGoOnAlone = otherWorkers > 0 && context.SpinLimitScaled >= SpinLowerLimitScaled() + (_wakeLatencyUsecScaled >> 2);
         int minSpinners = mayGoOnAlone && _loneLongSpinScore >= SpinnerCapOne / 2 ? 1 : 2;
 
         Counts counts = _separated._counts.ReadAtomic();
@@ -187,7 +174,7 @@ internal sealed partial class LowLevelLifoSemaphore
             int spinnerCount = counts.SpinnerCount;
             if (hasTimeLeft && counts.SignalCount == 0 && spinnerCount >= minSpinners && spinnerCount <= width)
             {
-                longSpinnerCount = spinnerCount;
+                context.LongSpinnerCount = spinnerCount;
                 return null;
             }
 
@@ -207,21 +194,15 @@ internal sealed partial class LowLevelLifoSemaphore
             {
                 if (counts.SignalCount != 0)
                 {
-                    RecordSpinClaim(waitStartTick, spinLimitScaled, longSpinnerCount, out feedback);
+                    RecordSpinClaim(in context, out feedback);
                     return true;
                 }
 
-                RecordSpinRunOut(spinLimitScaled);
-                if (IsLongSpinRecorded(longSpinnerCount))
+                RecordSpinRunOut(context.SpinLimitScaled);
+                if (IsLongSpinRecorded(context.LongSpinnerCount))
                 {
-                    RecordLongSpin(LongSpinLimitScaled() - spinLimitScaled, dispatchScaled: 0, isLone: longSpinnerCount == 1);
-                }
-
-                // Only the score kept a lone spinner that had both reason and time to go on from a long spin.
-                bool refusedAlone = hasTimeLeft && mayGoOnAlone && spinnerCount == 1;
-                if (refusedAlone)
-                {
-                    MoveLoneLongSpinScore(SpinnerCapOne >> LoneLongSpinRetryShift);
+                    RecordLongSpin(
+                        LongSpinLimitScaled() - context.SpinLimitScaled, dispatchScaled: 0, isLone: context.LongSpinnerCount == 1);
                 }
 
                 if (timeoutMs == 0)
@@ -229,14 +210,19 @@ internal sealed partial class LowLevelLifoSemaphore
                     return false;
                 }
 
-                bool isTrial = hasTimeLeft && spinnerCount == width + 1 && spinnerCount <= MaxLongSpinnerWidth;
-                return WaitAsWaiter(
-                    timeoutMs,
-                    waitStartTick,
-                    refusedByCap: false,
-                    refusedAlone,
-                    trialSpinLimitScaled: isTrial ? spinLimitScaled : 0,
-                    out feedback);
+                context.Reason = ParkReason.SpinExpired;
+                if (hasTimeLeft && spinnerCount == 1 && mayGoOnAlone)
+                {
+                    // Only the score kept this lone spinner, which had both reason and time to go on, from a long spin.
+                    context.Reason = ParkReason.LoneRefused;
+                    MoveLoneLongSpinScore(SpinnerCapOne >> LoneLongSpinRetryShift);
+                }
+                else if (hasTimeLeft && spinnerCount == width + 1 && spinnerCount <= MaxLongSpinnerWidth)
+                {
+                    context.Reason = ParkReason.WidthTrial;
+                }
+
+                return WaitAsWaiter(timeoutMs, context, out feedback);
             }
 
             if (countsBeforeUpdate.SignalCount == 0)
@@ -252,19 +238,19 @@ internal sealed partial class LowLevelLifoSemaphore
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void RecordSpinClaim(long spinStartTick, int spinLimitScaled, int longSpinnerCount, out ClaimFeedback feedback)
+    private void RecordSpinClaim(in WaitContext context, out ClaimFeedback feedback)
     {
         long claimTick = Stopwatch.GetTimestamp();
-        int arrivalScaled = ToScaledUsec(claimTick - spinStartTick);
+        int arrivalScaled = ToScaledUsec(claimTick - context.StartTick);
         RecordSpinArrival(arrivalScaled);
 
         // Cap the charged spin times at the limits so off-CPU preemption time is not counted as wasted spinning.
         feedback = default;
-        feedback.CapStep = WastedSpinCapStep(Math.Max(1, Math.Min(arrivalScaled, spinLimitScaled)));
-        if (IsLongSpinRecorded(longSpinnerCount))
+        feedback.CapStep = WastedSpinCapStep(Math.Max(1, Math.Min(arrivalScaled, context.SpinLimitScaled)));
+        if (IsLongSpinRecorded(context.LongSpinnerCount))
         {
-            feedback.ExtraSpinScaled = Math.Max(1, Math.Min(arrivalScaled, LongSpinLimitScaled()) - spinLimitScaled);
-            feedback.IsLone = longSpinnerCount == 1;
+            feedback.ExtraSpinScaled = Math.Max(1, Math.Min(arrivalScaled, LongSpinLimitScaled()) - context.SpinLimitScaled);
+            feedback.IsLone = context.LongSpinnerCount == 1;
             feedback.ClaimTick = claimTick;
         }
     }

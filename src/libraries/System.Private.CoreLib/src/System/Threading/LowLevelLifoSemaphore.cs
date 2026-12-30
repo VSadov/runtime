@@ -143,6 +143,41 @@ namespace System.Threading
             internal readonly bool IsPending => (CapStep | ExtraSpinScaled) != 0;
         }
 
+        // Why a thread parks. This tells what its wake says about spinning (see RecordWake).
+        private enum ParkReason : byte
+        {
+            // Not directly after a spin or a refusal, so the wake says nothing.
+            None,
+
+            // Its spin ran out.
+            SpinExpired,
+
+            // The spinner cap refused it a spin. It serves as a trial for raising the cap.
+            CapTrial,
+
+            // Its spin ran out, and as a lone spinner it was refused a long spin only because of _loneLongSpinScore.
+            LoneRefused,
+
+            // Its spin ran out, and it was one spinner too many for a long spin. It serves as a trial for raising _longSpinnerWidth.
+            WidthTrial,
+        }
+
+        // What a thread knows about its wait, first while it spins and then while it parks.
+        private struct WaitContext
+        {
+            // When the spin started or was refused by the spinner cap.
+            internal long StartTick;
+
+            // The limits of the spin, both from StartTick. The one for a long spin is set when the spin limit was reached.
+            internal int SpinLimitScaled;
+            internal int LongSpinLimitScaled;
+
+            // How many threads spun when this one went on for a long spin, or 0 if it did not.
+            internal int LongSpinnerCount;
+
+            internal ParkReason Reason;
+        }
+
         // When we need to block threads we use a linked list of per-thread blockers.
         // When we need to wake a worker, we pop the topmost blocker and release it.
         private sealed class LifoBlockerNode
@@ -250,8 +285,7 @@ namespace System.Threading
             // caller wants to park the thread.
             MaybeWakeWaiter(counts);
 
-            return WaitAsWaiter(
-                timeoutMs, waitStartTimestamp: 0, refusedByCap: false, refusedAlone: false, trialSpinLimitScaled: 0, out _);
+            return WaitAsWaiter(timeoutMs, context: default, out _);
         }
 
         // If we have signals and have waiters, we need to make sure at least one is waking.
@@ -309,13 +343,7 @@ namespace System.Threading
             while (HasWaitersToWake(counts));
         }
 
-        private bool WaitAsWaiter(
-            int timeoutMs,
-            long waitStartTimestamp,
-            bool refusedByCap,
-            bool refusedAlone,
-            int trialSpinLimitScaled,
-            out ClaimFeedback feedback)
+        private bool WaitAsWaiter(int timeoutMs, WaitContext context, out ClaimFeedback feedback)
         {
             Debug.Assert(timeoutMs > 0 || timeoutMs == -1);
 
@@ -329,7 +357,7 @@ namespace System.Threading
                 // workers that have not been woken for very long time.
                 // We do not need to reduce the timeout after spurious wakes as that will only result
                 // in workers that are woken spuriously to eventually exit and be replaced by new workers.
-                if (!Block(timeoutMs, waitStartTimestamp, refusedByCap, refusedAlone, trialSpinLimitScaled, out feedback))
+                if (!Block(timeoutMs, in context, out feedback))
                 {
                     // Unregister the waiter, but do not decrement wake count, the thread did not observe a wake.
                     _separated._counts.InterlockedDecrementWaiterCount();
@@ -337,10 +365,7 @@ namespace System.Threading
                 }
 
                 // A re-park after a spurious wake no longer directly follows the initial spin or cap refusal.
-                waitStartTimestamp = 0;
-                refusedByCap = false;
-                refusedAlone = false;
-                trialSpinLimitScaled = 0;
+                context = default;
 
                 // The thread could not obtain work for quite a while. We will require a 4 usec
                 // cooldown before reintroducing the thread. The sleep/wake transition typically
@@ -414,13 +439,7 @@ namespace System.Threading
             MaybeWakeWaiter(counts);
         }
 
-        private bool Block(
-            int timeoutMs,
-            long waitStartTimestamp,
-            bool refusedByCap,
-            bool refusedAlone,
-            int trialSpinLimitScaled,
-            out ClaimFeedback feedback)
+        private bool Block(int timeoutMs, in WaitContext context, out ClaimFeedback feedback)
         {
             Debug.Assert(timeoutMs >= -1);
             feedback = default;
@@ -495,7 +514,7 @@ namespace System.Threading
                         timeoutMs = 10;
                     }
 
-                    RecordWake(blockerNode, waitStartTimestamp, refusedByCap, refusedAlone, trialSpinLimitScaled, ref feedback);
+                    RecordWake(blockerNode, in context, ref feedback);
                 }
                 finally
                 {
@@ -575,8 +594,8 @@ namespace System.Threading
 
                 if (top is not null)
                 {
-                    // The woken thread does everything else that there is to learn from this wake (see RecordWake). Published before
-                    // releasing the blocker, as that thread may immediately reuse the node for a subsequent park.
+                    // All that the woken thread needs to learn from this wake (see RecordWake). Published before the wake, as that
+                    // thread may immediately reuse the node for a subsequent park.
                     if (_maxSpinLimitScaled != 0)
                     {
                         top._wakeIssuedTimestamp = Stopwatch.GetTimestamp();
@@ -629,17 +648,10 @@ namespace System.Threading
 
         // --- Wake accounting ---
 
-        // Learns from an OS wake when the woken thread runs again. A thread that parked after a spin or because it was refused one
-        // can tell by the time at which the wake was issued whether spinning (on) would have caught the signal. That is judged before
-        // this wake moves the estimate of the wake latency. A successful trial only counts if the first dispatch finds work, so its
-        // result goes to the feedback.
-        private void RecordWake(
-            LifoBlockerNode node,
-            long waitStartTimestamp,
-            bool refusedByCap,
-            bool refusedAlone,
-            int trialSpinLimitScaled,
-            ref ClaimFeedback feedback)
+        // Learns from an OS wake when the woken thread runs again. The time at which the wake was issued shows whether spinning would
+        // have caught the signal. This is judged before the wake moves the estimate of the wake latency. The result of a trial goes to
+        // the feedback, as it only counts if the first dispatch finds work.
+        private void RecordWake(LifoBlockerNode node, in WaitContext context, ref ClaimFeedback feedback)
         {
             if (_maxSpinLimitScaled == 0)
             {
@@ -648,27 +660,27 @@ namespace System.Threading
 
             long now = Stopwatch.GetTimestamp();
             long issued = node._wakeIssuedTimestamp;
-            if (waitStartTimestamp != 0)
+            if (context.Reason != ParkReason.None)
             {
                 bool covered = node._covered;
-                int arrivalScaled = ToScaledUsec(issued - waitStartTimestamp);
-                if (refusedByCap)
+                int arrivalScaled = ToScaledUsec(issued - context.StartTick);
+                if (context.Reason == ParkReason.CapTrial)
                 {
                     feedback.CapStep = covered ? 0 : TrialCapStep(arrivalScaled);
                 }
                 else
                 {
-                    if (trialSpinLimitScaled != 0 && !covered)
+                    if (context.Reason == ParkReason.WidthTrial && !covered)
                     {
                         int longSpinLimitScaled = LongSpinLimitScaled();
                         if (arrivalScaled < longSpinLimitScaled)
                         {
-                            feedback.ExtraSpinScaled = Math.Max(1, arrivalScaled - trialSpinLimitScaled);
+                            feedback.ExtraSpinScaled = Math.Max(1, arrivalScaled - context.SpinLimitScaled);
                         }
                         else
                         {
                             // A long spin would have run out before this wake.
-                            RecordLongSpin(longSpinLimitScaled - trialSpinLimitScaled, dispatchScaled: 0, isLone: false);
+                            RecordLongSpin(longSpinLimitScaled - context.SpinLimitScaled, dispatchScaled: 0, isLone: false);
                         }
                     }
 
@@ -676,7 +688,7 @@ namespace System.Threading
                 }
             }
 
-            RecordWakeLatency(now - issued, refusedAlone);
+            RecordWakeLatency(now - issued, refusedAlone: context.Reason == ParkReason.LoneRefused);
         }
 
         // Updates the moving average of wake latency. Samples are clipped at MaxWakeLatencySampleScaled so scheduler preemptions do
