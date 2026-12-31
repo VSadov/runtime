@@ -15,7 +15,7 @@ namespace System.Threading
     /// </summary>
     internal sealed partial class LowLevelLifoSemaphore
     {
-        // Spinning before parking is governed by four decoupled components:
+        // Spinning before parking is governed by four components:
         //
         // 1. Wake latency estimator (_wakeLatencyUsecScaled):
         //    Tracks an exponential moving average of the time from issuing an OS wake to the woken thread resuming execution
@@ -23,29 +23,31 @@ namespace System.Threading
         //    run-queue saturation do not distort the estimate of idle-core wake latency, independent of UnfairSemaphoreSpinLimit.
         //
         // 2. Spin duration controller (_dynamicSpinLimitScaled):
-        //    Adapts the per-spin deadline within [SpinLowerLimitScaled, SpinUpperLimitScaled], bounded above by both the
+        //    Learns one spin duration within [SpinLowerLimitScaled, LongSpinUpperLimitScaled], bounded above by both the
         //    configured absolute ceiling (UnfairSemaphoreSpinLimit, default DefaultMaxSpinLimitUsec; 0 disables spinning) and
-        //    SpinUpperLimitWakeFactor times the estimated wake latency (beyond which spinning costs more than parking and waking),
-        //    and bounded below by max(MinSpinLimitUsec, W / 2^SpinLowerLimitWakeShift). Signal arrivals in the upper half of the
-        //    active spin limit up to the cut-off step the estimate up by a fraction of the wake latency they would save; arrivals
-        //    at or past the cut-off step it down by the same fraction of the wasted spin (see RecordSpinArrival). The first
-        //    InitialSpins spins do not read the clock or yield; subsequent polls check the deadline and yield once per
-        //    SpinsPerYield spins.
+        //    LongSpinLimitWakeFactor times the estimated wake latency, and bounded below by max(MinSpinLimitUsec,
+        //    W / 2^SpinLowerLimitWakeShift). Signal arrivals past half of the duration and before its ceiling step it up by a
+        //    fraction of the wake latency they would save; arrivals at or past the ceiling step it down by the same fraction of
+        //    the duration (see RecordSpinArrival). Every spinner may spin up to the ordinary limit: the learned duration, capped
+        //    at SpinUpperLimitWakeFactor times the estimated wake latency (beyond which spinning costs more than parking and
+        //    waking). Only long spins go on to the full duration. The first InitialSpins spins do not read the clock or yield;
+        //    subsequent polls check the deadline and yield once per SpinsPerYield spins.
         //
         // 3. Concurrent spinner cap (_spinnerCap):
         //    Limits how many threads spin simultaneously; threads arriving when SpinnerCount has reached the cap register
-        //    directly as waiters without spinning. A refused thread acts as a trial for raising the cap: if an uncapped wake
-        //    arrives before the current spin limit and its first dispatch finds work, the cap steps up by one spinner less the
-        //    spin cost that catch would have incurred (see TrialCapStep). Conversely, a spin that times out or claims a signal
-        //    whose dispatch finds no work steps the cap down by the wasted spin shared across the cap (see WastedSpinCapStep
-        //    and RecordClaimOutcome).
+        //    directly as waiters without spinning. A refused thread acts as a trial for raising the cap: if an uncovered wake
+        //    arrives before the current ordinary spin limit and its first dispatch finds work, the cap steps up by one spinner
+        //    less the spin cost that catch would have incurred (see TrialCapStep). Conversely, a spin that times out or claims a
+        //    signal whose dispatch finds no work steps the cap down by the wasted spin, counted up to the ordinary limit and
+        //    shared across the cap (see WastedSpinCapStep and RecordClaimOutcome).
         //
         // 4. Long spins (MaxLongSpinners):
         //    Parked workers are woken one after another, so work that finds all of them parked waits for a wake, and work that
-        //    needs a second worker waits for two. To bridge longer gaps between work, a spinner that reaches its spin limit goes
-        //    on if no more than MaxLongSpinners threads spin, itself included. The long spin ends at LongSpinLimitWakeFactor times
-        //    the estimated wake latency or at the configured absolute ceiling. It can keep a processor busy for as long as work
-        //    arrives in such gaps, so only a few threads may do it.
+        //    needs a second worker waits for two. That latency matters even for tiny work items. To bridge longer gaps between
+        //    work, a spinner that reaches the ordinary limit goes on to the full learned duration if no more than MaxLongSpinners
+        //    threads spin, itself included. This is an upper bound checked on a snapshot of the counts, not a reservation. There
+        //    is no long spin if the learned duration does not exceed the ordinary limit. While work keeps arriving in such gaps,
+        //    the duration stays long and a long spinner keeps a processor busy, so only a few threads may do it.
         //
         // Times are represented in scaled microseconds (microseconds << UsecScaleShift) to preserve fractional steps.
         private const int UsecScaleShift = 3;
@@ -612,28 +614,35 @@ namespace System.Threading
         private int SpinLowerLimitScaled() =>
             Math.Min(_maxSpinLimitScaled, Math.Max(MinSpinLimitScaled, _wakeLatencyUsecScaled >> SpinLowerLimitWakeShift));
 
-        // Cut-off of pointless spinning: SpinUpperLimitWakeFactor * W, capped at _maxSpinLimitScaled.
+        // Ceiling of the ordinary spin limit: SpinUpperLimitWakeFactor * W, capped at _maxSpinLimitScaled.
         private int SpinUpperLimitScaled() =>
             Math.Min(_maxSpinLimitScaled, _wakeLatencyUsecScaled * SpinUpperLimitWakeFactor);
 
-        // Limit of a long spin, also from the start of the spin: LongSpinLimitWakeFactor * W, capped at _maxSpinLimitScaled.
-        private int LongSpinLimitScaled() =>
+        // Ceiling of the learned spin duration: LongSpinLimitWakeFactor * W, capped at _maxSpinLimitScaled.
+        private int LongSpinUpperLimitScaled() =>
             Math.Min(_maxSpinLimitScaled, _wakeLatencyUsecScaled * LongSpinLimitWakeFactor);
 
-        // Active spin limit for a spin starting now, or 0 when spinning is disabled.
+        // Limits for a spin starting now, both counted from its start. Returns the ordinary limit, which applies to every spinner:
+        // the learned duration capped at SpinUpperLimitScaled. longSpinLimitScaled is the full learned duration, the limit of a
+        // long spin. It is never below the ordinary limit. Both are 0 when spinning is disabled.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private int SpinLimitScaled() =>
-            _maxSpinLimitScaled == 0 ? 0 : Math.Max(SpinLowerLimitScaled(), Math.Min(_dynamicSpinLimitScaled, SpinUpperLimitScaled()));
+        private int SpinLimitScaled(out int longSpinLimitScaled)
+        {
+            int lower = SpinLowerLimitScaled();
+            longSpinLimitScaled = Math.Max(lower, Math.Min(_dynamicSpinLimitScaled, LongSpinUpperLimitScaled()));
+            return Math.Max(lower, Math.Min(longSpinLimitScaled, SpinUpperLimitScaled()));
+        }
 
         // Updates _dynamicSpinLimitScaled from the time between spin start and signal arrival (claim time for a successful spin,
         // or wake-issue time for a spin that timed out and parked). Arrivals in (limit / 2, upper) step up by W / 16; arrivals
         // at or past upper step down by limit / 16 unless the parked node was covered by a newer LIFO waiter (which consumed any
-        // intermediate signals, so this node's wake time does not bound when the first signal arrived).
+        // intermediate signals, so this node's wake time does not bound when the first signal arrived). Here limit is the full
+        // learned duration and upper its ceiling, not the ordinary limit, so arrivals that only a long spin can catch raise it too.
         private void RecordSpinArrival(long arrivalTicks, bool covered = false)
         {
             int arrival = ToScaledUsec(arrivalTicks);
             int lower = SpinLowerLimitScaled();
-            int upper = Math.Max(lower, SpinUpperLimitScaled());
+            int upper = Math.Max(lower, LongSpinUpperLimitScaled());
             int limit = Math.Clamp(_dynamicSpinLimitScaled, lower, upper);
 
             int newLimit;
@@ -684,12 +693,13 @@ namespace System.Threading
             return -(int)Math.Clamp((long)wastedScaled * (SpinnerCapOne >> SpinnerCapStepShift) / divisor, 1, int.MaxValue);
         }
 
-        // Positive cap step when an uncovered cap-refused thread is woken within the current spin limit: one spinner (SpinnerCapOne)
-        // discounted by the spin cost (1/2^SpinnerCapStepShift spinner per W) that catching the signal by spinning would have spent.
+        // Positive cap step when an uncovered cap-refused thread is woken within the current ordinary spin limit: one spinner
+        // (SpinnerCapOne) discounted by the spin cost (1/2^SpinnerCapStepShift spinner per W) that catching the signal by spinning
+        // would have spent.
         private int TrialCapStep(long arrivalTicks)
         {
             int arrival = ToScaledUsec(arrivalTicks);
-            if (arrival >= SpinLimitScaled())
+            if (arrival >= SpinLimitScaled(out _))
             {
                 return 0;
             }

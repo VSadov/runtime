@@ -78,9 +78,9 @@ internal sealed partial class LowLevelLifoSemaphore
             }
 
             long waitStartTick = Stopwatch.GetTimestamp();
-            int spinLimitScaled = SpinLimitScaled();
+            int spinLimitScaled = SpinLimitScaled(out int longSpinLimitScaled);
             long spinLimitTicks = ScaledUsecToTicks(spinLimitScaled);
-            long longSpinLimitTicks = ScaledUsecToTicks(LongSpinLimitScaled());
+            long longSpinLimitTicks = ScaledUsecToTicks(longSpinLimitScaled);
 
             // Poll without reading the clock or yielding for InitialSpins, then check the deadline on each subsequent poll
             // and yield once per SpinsPerYield spins. The backoff ceiling follows the spinner count last observed.
@@ -114,16 +114,20 @@ internal sealed partial class LowLevelLifoSemaphore
                     continue;
                 }
 
+                // Past its limit, a spinner that sees no signal goes on for a long spin or leaves. It can leave only if the counts
+                // that it decided on have not changed; otherwise it is still a spinner and decides again on the next poll.
                 long spinTicks = Stopwatch.GetTimestamp() - waitStartTick;
-                if (spinTicks >= spinLimitTicks)
+                if (spinTicks >= spinLimitTicks && counts.SignalCount == 0)
                 {
-                    if (counts.SpinnerCount > MaxLongSpinners || spinTicks >= longSpinLimitTicks)
+                    if (timeoutMs != 0 && counts.SpinnerCount <= MaxLongSpinners && spinTicks < longSpinLimitTicks)
+                    {
+                        // One of the last few spinners goes on for a long spin.
+                        spinLimitTicks = longSpinLimitTicks;
+                    }
+                    else if (TryUnregisterSpinner(counts, timeoutMs))
                     {
                         break;
                     }
-
-                    // One of the last few spinners goes on for a long spin.
-                    spinLimitTicks = longSpinLimitTicks;
                 }
 
                 if (spinsSinceYield >= SpinsPerYield)
@@ -133,62 +137,30 @@ internal sealed partial class LowLevelLifoSemaphore
                 }
             }
 
-            return UnregisterSpinner(timeoutMs, waitStartTick, spinLimitScaled, out claimCapStep);
+            // The spin ended without a signal. The spinner cap is charged for the ordinary limit only, also after a long spin.
+            RecordSpinRunOut(spinLimitScaled);
+            return timeoutMs != 0 && WaitAsWaiter(timeoutMs, waitStartTick, refusedByCap: false, out claimCapStep);
         }
 
         return WaitNoSpin(timeoutMs);
     }
 
-    // Atomically unregisters a timed-out spinner and either claims a signal that arrived since the last check or registers as a
-    // waiter, ensuring no signal counted against this spinner is left without a wake.
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private bool UnregisterSpinner(int timeoutMs, long waitStartTick, int spinLimitScaled, out int claimCapStep)
+    // Unregisters a spinner that saw no signal and, unless timeoutMs is 0, registers it as a waiter in the same update. This is a
+    // single attempt on the counts that the caller decided on. It fails if they have changed, for instance because a signal has
+    // arrived or another spinner has left; the thread is then still a spinner. So no signal counted against this spinner is left
+    // without a wake, and spinners that saw the same counts cannot all leave on them.
+    private bool TryUnregisterSpinner(Counts counts, int timeoutMs)
     {
-        claimCapStep = 0;
-        Counts counts = _separated._counts.ReadAtomic();
-        uint collisionCount = 0;
-        while (true)
+        Debug.Assert(counts.SignalCount == 0);
+
+        Counts newCounts = counts;
+        newCounts.DecrementSpinnerCount();
+        if (timeoutMs != 0)
         {
-            Counts newCounts = counts;
-            newCounts.DecrementSpinnerCount();
-            if (counts.SignalCount != 0)
-            {
-                newCounts.DecrementSignalCount();
-            }
-            else if (timeoutMs != 0)
-            {
-                newCounts.IncrementWaiterCount();
-            }
-
-            Counts countsBeforeUpdate = _separated._counts.InterlockedCompareExchange(newCounts, counts);
-            if (countsBeforeUpdate == counts)
-            {
-                if (counts.SignalCount != 0)
-                {
-                    claimCapStep = RecordSpinClaim(waitStartTick, spinLimitScaled);
-                    return true;
-                }
-
-                RecordSpinRunOut(spinLimitScaled);
-
-                if (timeoutMs == 0)
-                {
-                    return false;
-                }
-
-                return WaitAsWaiter(timeoutMs, waitStartTick, refusedByCap: false, out claimCapStep);
-            }
-
-            if (countsBeforeUpdate.SignalCount == 0)
-            {
-                Backoff.Exponential(collisionCount++);
-                counts = _separated._counts.ReadAtomic();
-            }
-            else
-            {
-                counts = countsBeforeUpdate;
-            }
+            newCounts.IncrementWaiterCount();
         }
+
+        return _separated._counts.InterlockedCompareExchange(newCounts, counts) == counts;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -197,8 +169,8 @@ internal sealed partial class LowLevelLifoSemaphore
         long arrivalTicks = Stopwatch.GetTimestamp() - spinStartTick;
         RecordSpinArrival(arrivalTicks);
 
-        // Cap the charged spin time at spinLimitScaled so off-CPU preemption time is not counted as wasted spinning. The rest of a
-        // long spin is not charged either, as the spinner cap only decides which threads start spinning.
+        // Cap the charged spin time at spinLimitScaled, the ordinary limit, so off-CPU preemption time is not counted as wasted
+        // spinning. The rest of a long spin is not charged either, as the spinner cap only decides which threads start spinning.
         return WastedSpinCapStep(Math.Max(1, Math.Min(ToScaledUsec(arrivalTicks), spinLimitScaled)));
     }
 
