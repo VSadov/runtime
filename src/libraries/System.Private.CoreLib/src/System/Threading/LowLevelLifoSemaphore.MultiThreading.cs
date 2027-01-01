@@ -167,7 +167,16 @@ internal sealed partial class LowLevelLifoSemaphore
     private int RecordSpinClaim(long spinStartTick, int spinLimitScaled)
     {
         long arrivalTicks = Stopwatch.GetTimestamp() - spinStartTick;
-        RecordSpinArrival(arrivalTicks);
+
+        // This signal is claimed without waiting for a wake, so the thread's next spin starts on time.
+        bool delayedByWake = false;
+        if (t_blockerNode is { _delayedByWake: true } blockerNode)
+        {
+            blockerNode._delayedByWake = false;
+            delayedByWake = true;
+        }
+
+        RecordSpinArrival(arrivalTicks, delayedByWake);
 
         // Cap the charged spin time at spinLimitScaled, the ordinary limit, so off-CPU preemption time is not counted as wasted
         // spinning. The rest of a long spin is not charged either, as the spinner cap only decides which threads start spinning.
