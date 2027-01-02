@@ -28,11 +28,12 @@ namespace System.Threading
         //    LongSpinLimitWakeFactor times the estimated wake latency, and bounded below by max(MinSpinLimitUsec,
         //    W / 2^SpinLowerLimitWakeShift). Signal arrivals past half of the duration and before its ceiling step it up by a
         //    fraction of the wake latency they would save; arrivals at or past the ceiling step it down by the same fraction of
-        //    the duration. A thread that had to be woken starts its next spin late, so W is added to that arrival before it is
-        //    compared with the ceiling (see RecordSpinArrival). Every spinner may spin up to the ordinary limit: the learned
-        //    duration, capped at SpinUpperLimitWakeFactor times the estimated wake latency (beyond which spinning costs more
-        //    than parking and waking). Only long spins go on to the full duration. The first InitialSpins spins do not read the
-        //    clock or yield; subsequent polls check the deadline and yield once per SpinsPerYield spins.
+        //    the duration (see RecordSpinArrival). A thread that had to be woken starts its next spin late; if that spin misses,
+        //    the next signal is timed as if the spin had started W earlier (see WaitSlow). Every spinner may spin up to the
+        //    ordinary limit: the learned duration, capped at SpinUpperLimitWakeFactor times the estimated wake latency (beyond
+        //    which spinning costs more than parking and waking). Only long spins go on to the full duration. The first
+        //    InitialSpins spins do not read the clock or yield; subsequent polls check the deadline and yield once per
+        //    SpinsPerYield spins.
         //
         // 3. Concurrent spinner cap (_spinnerCap):
         //    Limits how many threads spin simultaneously; threads arriving when SpinnerCount has reached the cap register
@@ -103,10 +104,12 @@ namespace System.Threading
             internal LifoBlockerNode? _next;
             internal LowLevelThreadBlocker _blocker = new LowLevelThreadBlocker();
 
-            // Timestamp when WakeOneCore issued the wake for this node, or 0 if none.
+            // Timestamp when WakeOneCore last issued a wake for this node, or 0 if none or if the thread has claimed a signal while
+            // spinning since then. Unless it is 0, the thread starts its next spin about one wake latency late.
             internal long _wakeIssuedTimestamp;
 
-            // Timestamp when the preceding spin started or when the spinner cap refused spinning, or 0 if neither preceded parking.
+            // Timestamp when the preceding spin started (corrected for a late start, see WaitSlow) or when the spinner cap refused
+            // spinning, or 0 if neither preceded parking.
             internal long _waitStartTimestamp;
 
             // True when _waitStartTimestamp records a spinner-cap refusal rather than a completed spin.
@@ -118,10 +121,6 @@ namespace System.Threading
 
             // Positive spinner-cap trial step computed on wake for an uncovered cap refusal, or 0.
             internal int _capStep;
-
-            // True after an OS wake until the thread claims a signal while spinning. Until then the thread is about one wake latency
-            // behind, so its spin starts that much late.
-            internal bool _delayedByWake;
 
             ~LifoBlockerNode()
             {
@@ -440,7 +439,6 @@ namespace System.Threading
                     }
 
                     RecordWakeLatency(blockerNode);
-                    blockerNode._delayedByWake = true;
 
                     claimCapStep = blockerNode._capStep;
                     blockerNode._capStep = 0;
@@ -535,7 +533,6 @@ namespace System.Threading
                         long waitStart = top._waitStartTimestamp;
                         bool refusedByCap = top._refusedByCap;
                         bool covered = top._covered;
-                        bool delayedByWake = top._delayedByWake;
 
                         top._capStep = waitStart != 0 && refusedByCap && !covered ? TrialCapStep(now - waitStart) : 0;
                         top._wakeIssuedTimestamp = now;
@@ -543,7 +540,7 @@ namespace System.Threading
 
                         if (waitStart != 0 && !refusedByCap)
                         {
-                            RecordSpinArrival(now - waitStart, delayedByWake, covered);
+                            RecordSpinArrival(now - waitStart, covered);
                         }
                     }
                 }
@@ -602,8 +599,6 @@ namespace System.Threading
                 return;
             }
 
-            node._wakeIssuedTimestamp = 0;
-
             int sampleScaled = Math.Min(ToScaledUsec(Stopwatch.GetTimestamp() - issued), MaxWakeLatencySampleScaled);
             int scaled = _wakeLatencyUsecScaled;
             _wakeLatencyUsecScaled = scaled - (scaled >> WakeLatencyAverageShift) + (sampleScaled >> WakeLatencyAverageShift);
@@ -645,23 +640,15 @@ namespace System.Threading
         // at or past upper step down by limit / 16 unless the parked node was covered by a newer LIFO waiter (which consumed any
         // intermediate signals, so this node's wake time does not bound when the first signal arrived). Here limit is the full
         // learned duration and upper its ceiling, not the ordinary limit, so arrivals that only a long spin can catch raise it too.
-        //
-        // After a wake (delayedByWake) the spin starts about W late, which shortens the gap to a signal that arrives at a fixed
-        // rate. So W is added to the arrival for the comparison with upper. Otherwise gaps just beyond upper would keep the limit
-        // long, although a thread that catches a signal starts its next spin on time and misses the next one. The cost: if the
-        // next signal depends on the thread's own work, as in request/response traffic, a late start does not shorten the gap, and
-        // gaps less than W below upper are given up. The comparison with limit / 2 uses the measured time, so that short gaps
-        // after a wake do not lengthen the spin.
-        private void RecordSpinArrival(long arrivalTicks, bool delayedByWake, bool covered = false)
+        private void RecordSpinArrival(long arrivalTicks, bool covered = false)
         {
             int arrival = ToScaledUsec(arrivalTicks);
             int lower = SpinLowerLimitScaled();
             int upper = Math.Max(lower, LongSpinUpperLimitScaled());
             int limit = Math.Clamp(_dynamicSpinLimitScaled, lower, upper);
-            int arrivalOnTime = delayedByWake ? arrival + _wakeLatencyUsecScaled : arrival;
 
             int newLimit;
-            if (arrivalOnTime >= upper)
+            if (arrival >= upper)
             {
                 if (covered)
                 {

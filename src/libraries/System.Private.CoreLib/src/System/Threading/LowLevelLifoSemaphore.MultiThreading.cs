@@ -139,6 +139,18 @@ internal sealed partial class LowLevelLifoSemaphore
 
             // The spin ended without a signal. The spinner cap is charged for the ordinary limit only, also after a long spin.
             RecordSpinRunOut(spinLimitScaled);
+
+            // If the thread has not claimed a signal while spinning since its last wake, this spin started about one wake latency
+            // late. Its start is moved back by that much for timing the next signal. Otherwise signals at a fixed rate just beyond
+            // the longest spin would appear within its reach and keep the learned duration long, although a spin that starts on
+            // time misses them. The cost: if the next signal depends on the thread's own work, as in request/response traffic, a
+            // late start does not bring it closer, and gaps less than one wake latency below the ceiling of the learned duration
+            // are given up.
+            if (t_blockerNode is { _wakeIssuedTimestamp: not 0 })
+            {
+                waitStartTick -= ScaledUsecToTicks(_wakeLatencyUsecScaled);
+            }
+
             return timeoutMs != 0 && WaitAsWaiter(timeoutMs, waitStartTick, refusedByCap: false, out claimCapStep);
         }
 
@@ -167,16 +179,10 @@ internal sealed partial class LowLevelLifoSemaphore
     private int RecordSpinClaim(long spinStartTick, int spinLimitScaled)
     {
         long arrivalTicks = Stopwatch.GetTimestamp() - spinStartTick;
+        RecordSpinArrival(arrivalTicks);
 
-        // This signal is claimed without waiting for a wake, so the thread's next spin starts on time.
-        bool delayedByWake = false;
-        if (t_blockerNode is { _delayedByWake: true } blockerNode)
-        {
-            blockerNode._delayedByWake = false;
-            delayedByWake = true;
-        }
-
-        RecordSpinArrival(arrivalTicks, delayedByWake);
+        // This signal took no wake, so the thread starts its next spin on time.
+        t_blockerNode?._wakeIssuedTimestamp = 0;
 
         // Cap the charged spin time at spinLimitScaled, the ordinary limit, so off-CPU preemption time is not counted as wasted
         // spinning. The rest of a long spin is not charged either, as the spinner cap only decides which threads start spinning.
